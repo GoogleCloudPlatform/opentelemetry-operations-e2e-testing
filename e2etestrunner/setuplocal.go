@@ -23,12 +23,12 @@ import (
 	"os"
 
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etestrunner/testclient"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/errdefs"
-	"github.com/docker/docker/pkg/stdcopy"
-	"github.com/docker/go-connections/nat"
+	"github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 )
 
 const localTfDir = "tf/local"
@@ -58,11 +58,10 @@ func SetupLocal(
 		return nil, cleanupTf, err
 	}
 
-	cli, err := client.NewClientWithOpts(client.FromEnv)
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, cleanupTf, err
 	}
-	cli.NegotiateAPIVersion(ctx)
 
 	createdRes, err := createContainer(ctx, cli, args, pubsubInfo, logger)
 	if err != nil {
@@ -86,7 +85,7 @@ func SetupLocal(
 	cleanupAll := func() {
 		logger.Printf("Stopping and removing container ID %v\n", containerID)
 		timeout := 15
-		err := cli.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeout})
+		_, err := cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{Timeout: &timeout})
 		if err != nil {
 			logger.Printf("Error stopping container: %v", err)
 		}
@@ -94,13 +93,13 @@ func SetupLocal(
 		// Defer ensures they run even if something panics
 		defer cleanupTf()
 
-		err = cli.ContainerRemove(ctx, containerID, container.RemoveOptions{Force: true})
+		_, err = cli.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{Force: true})
 		if err != nil {
 			logger.Printf("Error removing container: %v", err)
 		}
 	}
 
-	err = cli.ContainerStart(ctx, containerID, container.StartOptions{})
+	_, err = cli.ContainerStart(ctx, containerID, client.ContainerStartOptions{})
 	if err != nil {
 		return nil, cleanupAll, err
 	}
@@ -123,7 +122,11 @@ func createContainer(
 	args *e2etesting.Args,
 	pubsubInfo *setuptf.PubsubInfo,
 	logger *log.Logger,
-) (container.CreateResponse, error) {
+) (client.ContainerCreateResult, error) {
+	port, err := network.ParsePort(args.Local.Port)
+	if err != nil {
+		return client.ContainerCreateResult{}, fmt.Errorf("invalid port %q: %w", args.Local.Port, err)
+	}
 	env := []string{
 		"PORT=" + args.Local.Port,
 		"PROJECT_ID=" + args.ProjectID,
@@ -144,21 +147,20 @@ func createContainer(
 	}
 	return cli.ContainerCreate(
 		ctx,
-		&container.Config{
-			Image: args.Local.Image,
-			Env:   env,
-			ExposedPorts: nat.PortSet{
-				nat.Port(args.Local.Port): struct{}{},
+		client.ContainerCreateOptions{
+			Config: &container.Config{
+				Image: args.Local.Image,
+				Env:   env,
+				ExposedPorts: network.PortSet{
+					port: struct{}{},
+				},
+				User: args.Local.ContainerUser,
 			},
-			User: args.Local.ContainerUser,
+			HostConfig: &container.HostConfig{
+				Mounts:      mounts,
+				NetworkMode: container.NetworkMode(args.Local.Network),
+			},
 		},
-		&container.HostConfig{
-			Mounts:      mounts,
-			NetworkMode: container.NetworkMode(args.Local.Network),
-		},
-		nil,
-		nil,
-		"",
 	)
 }
 
@@ -172,7 +174,7 @@ func startForwardingContainerLogs(
 	reader, err := cli.ContainerLogs(
 		ctx,
 		containerID,
-		container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true},
+		client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Follow: true},
 	)
 	if err != nil {
 		return err
