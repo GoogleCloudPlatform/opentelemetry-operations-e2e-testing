@@ -25,8 +25,6 @@ import (
 	"os"
 	"os/exec"
 	"testing"
-
-	"google.golang.org/api/option"
 )
 
 // fakeApply returns a command that stands in for terraform apply: it prints
@@ -141,31 +139,26 @@ func TestCleanupTfValidation(t *testing.T) {
 	}
 }
 
-func TestGcsWorkspaceExists(t *testing.T) {
+func TestCleanupTfGCSCheck(t *testing.T) {
 	const (
 		projectID = "opentelemetry-ops-e2e"
 		testRunID = "1ed8a373-891d-440c-825e-4d549d001e5f"
-		wantPath  = "/b/opentelemetry-ops-e2e-e2e-tfstate/o/terraform%2Fstate%2F1ed8a373-891d-440c-825e-4d549d001e5f.tfstate"
+		wantPath  = "/storage/v1/b/opentelemetry-ops-e2e-e2e-tfstate/o/terraform%2Fstate%2F1ed8a373-891d-440c-825e-4d549d001e5f.tfstate"
 	)
+
+	logger := log.New(io.Discard, "", 0)
 
 	for _, tc := range []struct {
 		name       string
 		statusCode int
 		body       string
-		wantExists bool
 		wantErr    bool
 	}{
 		{
-			name:       "200 returns true",
-			statusCode: http.StatusOK,
-			body:       `{"bucket":"opentelemetry-ops-e2e-e2e-tfstate","name":"terraform/state/1ed8a373-891d-440c-825e-4d549d001e5f.tfstate"}`,
-			wantExists: true,
-		},
-		{
-			name:       "404 returns false without error",
+			name:       "404 skips cleanup without error",
 			statusCode: http.StatusNotFound,
 			body:       `{"error":{"code":404,"message":"No such object"}}`,
-			wantExists: false,
+			wantErr:    false,
 		},
 		{
 			name:       "403 returns error",
@@ -184,23 +177,39 @@ func TestGcsWorkspaceExists(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			exists, err := gcsWorkspaceExists(
-				context.Background(),
-				projectID,
-				testRunID,
-				option.WithEndpoint(srv.URL),
-				option.WithoutAuthentication(),
-				option.WithHTTPClient(srv.Client()),
-			)
+			t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+
+			err := CleanupTf(context.Background(), projectID, testRunID, logger)
 			if gotPath != wantPath {
 				t.Errorf("GCS request path = %q, want %q", gotPath, wantPath)
 			}
 			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Fatalf("gcsWorkspaceExists() error = %v, wantErr = %v", err, tc.wantErr)
-			}
-			if exists != tc.wantExists {
-				t.Errorf("gcsWorkspaceExists() = %v, want %v", exists, tc.wantExists)
+				t.Fatalf("CleanupTf() error = %v, wantErr = %v", err, tc.wantErr)
 			}
 		})
 	}
+
+	t.Run("200 workspace exists returns true", func(t *testing.T) {
+		var gotPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.EscapedPath()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"bucket":"opentelemetry-ops-e2e-e2e-tfstate","name":"terraform/state/1ed8a373-891d-440c-825e-4d549d001e5f.tfstate"}`)
+		}))
+		defer srv.Close()
+
+		t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+
+		exists, err := gcsWorkspaceExists(context.Background(), projectID, testRunID)
+		if gotPath != wantPath {
+			t.Errorf("GCS request path = %q, want %q", gotPath, wantPath)
+		}
+		if err != nil {
+			t.Fatalf("gcsWorkspaceExists() unexpected error = %v", err)
+		}
+		if !exists {
+			t.Errorf("gcsWorkspaceExists() = false, want true")
+		}
+	})
 }

@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
-	"google.golang.org/api/option"
 )
 
 const (
@@ -286,11 +285,11 @@ func tfVarMapToArgs(
 // gcsWorkspaceExists checks whether the Terraform workspace still exists by
 // reading the GCS backend state object. Note that GCS maps any HTTP 404
 // (including a nonexistent bucket) to storage.ErrObjectNotExist.
-func gcsWorkspaceExists(ctx context.Context, projectID, testRunID string, opts ...option.ClientOption) (bool, error) {
+func gcsWorkspaceExists(ctx context.Context, projectID, testRunID string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, gcsCheckTimeout)
 	defer cancel()
 
-	client, err := storage.NewClient(ctx, opts...)
+	client, err := storage.NewClient(ctx)
 	if err != nil {
 		return false, fmt.Errorf("creating storage client: %w", err)
 	}
