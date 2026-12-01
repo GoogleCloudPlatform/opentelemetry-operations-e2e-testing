@@ -15,10 +15,13 @@
 package setuptf
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"testing"
@@ -112,4 +115,101 @@ func TestRunApply(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanupTfValidation(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	for _, tc := range []struct {
+		name      string
+		testRunID string
+	}{
+		{name: "empty testRunID", testRunID: ""},
+		{name: "whitespace testRunID", testRunID: "   "},
+		{name: "default workspace", testRunID: "default"},
+		{name: "padded default workspace", testRunID: " default "},
+		{name: "trailing newline", testRunID: "1ed8a373-891d-440c-825e-4d549d001e5f\n"},
+		{name: "slash in testRunID", testRunID: "a/b"},
+		{name: "unexpanded substitution", testRunID: "$(body.message.data.id)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CleanupTf(context.Background(), "opentelemetry-ops-e2e", tc.testRunID, logger); err == nil {
+				t.Fatalf("CleanupTf(%q) = nil, want error", tc.testRunID)
+			}
+		})
+	}
+}
+
+func TestCleanupTfGCSCheck(t *testing.T) {
+	const (
+		projectID = "opentelemetry-ops-e2e"
+		testRunID = "1ed8a373-891d-440c-825e-4d549d001e5f"
+		wantPath  = "/storage/v1/b/opentelemetry-ops-e2e-e2e-tfstate/o/terraform%2Fstate%2F1ed8a373-891d-440c-825e-4d549d001e5f.tfstate"
+	)
+
+	logger := log.New(io.Discard, "", 0)
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		body       string
+		wantErr    bool
+	}{
+		{
+			name:       "404 skips cleanup without error",
+			statusCode: http.StatusNotFound,
+			body:       `{"error":{"code":404,"message":"No such object"}}`,
+			wantErr:    false,
+		},
+		{
+			name:       "403 returns error",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"code":403,"message":"Forbidden"}}`,
+			wantErr:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.EscapedPath()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.statusCode)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+
+			err := CleanupTf(context.Background(), projectID, testRunID, logger)
+			if gotPath != wantPath {
+				t.Errorf("GCS request path = %q, want %q", gotPath, wantPath)
+			}
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("CleanupTf() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("200 workspace exists returns true", func(t *testing.T) {
+		var gotPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.EscapedPath()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"bucket":"opentelemetry-ops-e2e-e2e-tfstate","name":"terraform/state/1ed8a373-891d-440c-825e-4d549d001e5f.tfstate"}`)
+		}))
+		defer srv.Close()
+
+		t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+
+		exists, err := gcsWorkspaceExists(context.Background(), projectID, testRunID)
+		if gotPath != wantPath {
+			t.Errorf("GCS request path = %q, want %q", gotPath, wantPath)
+		}
+		if err != nil {
+			t.Fatalf("gcsWorkspaceExists() unexpected error = %v", err)
+		}
+		if !exists {
+			t.Errorf("gcsWorkspaceExists() = false, want true")
+		}
+	})
 }
