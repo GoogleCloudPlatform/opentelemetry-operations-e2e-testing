@@ -18,8 +18,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,12 +34,19 @@ import (
 )
 
 type fakeStore struct {
-	objs    []*storage.ObjectAttrs
-	deleted []string
+	objs      []*storage.ObjectAttrs
+	mu        sync.Mutex
+	deleted   []string
+	deleteErr map[string]error
 }
 
 func (f *fakeStore) List(context.Context) ([]*storage.ObjectAttrs, error) { return f.objs, nil }
 func (f *fakeStore) DeleteLock(_ context.Context, obj string, _ int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.deleteErr[obj]; err != nil {
+		return err
+	}
 	f.deleted = append(f.deleted, obj)
 	return nil
 }
@@ -220,6 +229,47 @@ func TestDryRunAndExecuteOperationLogs(t *testing.T) {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected log substring %q in output:\n%s", want, out)
 			}
+		}
+	})
+
+	t.Run("delete lock failure skips publish and continues batch", func(t *testing.T) {
+		cfg, err := parseFlags([]string{"--project-id=test-proj", "--image=gcr.io/p/img:1", "--execute"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchObjs := []*storage.ObjectAttrs{
+			makeObj("terraform/state/0e30aee22fe1.tfstate", old, 100, 2),
+			makeObj("terraform/state/0e30aee22fe1.tflock", old, 50, 22),
+			makeObj("terraform/state/abcdef012345.tfstate", old, 100, 3),
+			makeObj("terraform/state/abcdef012345.tflock", old, 50, 33),
+		}
+		store := &fakeStore{
+			objs: batchObjs,
+			deleteErr: map[string]error{
+				"terraform/state/0e30aee22fe1.tflock": errors.New("precondition failed"),
+			},
+		}
+		var (
+			mu        sync.Mutex
+			published []string
+		)
+		publish := func(_ context.Context, _ *slog.Logger, _ string, ws string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			published = append(published, ws)
+			return nil
+		}
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, nil))
+		err = run(context.Background(), cfg, store, publish, logger)
+		if err == nil || !strings.Contains(err.Error(), "1 of 2 workspace cleanup(s) failed") {
+			t.Fatalf("run() error = %v, want partial failure error", err)
+		}
+		if len(store.deleted) != 1 || store.deleted[0] != "terraform/state/abcdef012345.tflock" {
+			t.Fatalf("deleted locks = %v, want [terraform/state/abcdef012345.tflock]", store.deleted)
+		}
+		if len(published) != 1 || published[0] != "abcdef012345" {
+			t.Fatalf("published = %v, want [abcdef012345]", published)
 		}
 	})
 }
