@@ -122,16 +122,16 @@ func TestSelectTargets(t *testing.T) {
 	if skipped != 2 || len(targets) != 2 {
 		t.Fatalf("got %d targets, %d skipped; want 2, 2", len(targets), skipped)
 	}
-	if targets[0].Name != uuidOpen || targets[0].LockObject != "" {
-		t.Errorf("expected oldest workspace %s first, got %+v", uuidOpen, targets[0])
+	if targets[0].Name != hexLocked || targets[0].LockGeneration != 33 {
+		t.Errorf("expected newest stale workspace %s first, got %+v", hexLocked, targets[0])
 	}
-	if targets[1].Name != hexLocked || targets[1].LockGeneration != 33 {
+	if targets[1].Name != uuidOpen || targets[1].LockObject != "" {
 		t.Errorf("unexpected targets[1]: %+v", targets[1])
 	}
 
 	limited, _ := selectTargets(objs, cutoff, 1)
-	if len(limited) != 1 || limited[0].Name != uuidOpen {
-		t.Errorf("expected limit=1 -> [%s], got %+v", uuidOpen, limited)
+	if len(limited) != 1 || limited[0].Name != hexLocked {
+		t.Errorf("expected limit=1 -> [%s], got %+v", hexLocked, limited)
 	}
 }
 

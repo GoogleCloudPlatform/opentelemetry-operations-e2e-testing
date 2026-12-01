@@ -318,7 +318,7 @@ func selectTargets(objects []*storage.ObjectAttrs, cutoff time.Time, limit int) 
 
 	sort.Slice(targets, func(i, j int) bool {
 		if !targets[i].StateUpdated.Equal(targets[j].StateUpdated) {
-			return targets[i].StateUpdated.Before(targets[j].StateUpdated)
+			return targets[i].StateUpdated.After(targets[j].StateUpdated)
 		}
 		return targets[i].Name < targets[j].Name
 	})
