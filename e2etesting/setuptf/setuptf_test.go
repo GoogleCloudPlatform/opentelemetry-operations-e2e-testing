@@ -128,6 +128,10 @@ func TestCleanupTfValidation(t *testing.T) {
 		{name: "empty testRunID", testRunID: ""},
 		{name: "whitespace testRunID", testRunID: "   "},
 		{name: "default workspace", testRunID: "default"},
+		{name: "padded default workspace", testRunID: " default "},
+		{name: "trailing newline", testRunID: "1ed8a373-891d-440c-825e-4d549d001e5f\n"},
+		{name: "slash in testRunID", testRunID: "a/b"},
+		{name: "unexpanded substitution", testRunID: "$(body.message.data.id)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := CleanupTf(context.Background(), "opentelemetry-ops-e2e", tc.testRunID, logger); err == nil {

@@ -22,10 +22,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
-	"strings"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -316,8 +316,8 @@ func CleanupTf(
 	testRunID string,
 	logger *log.Logger,
 ) error {
-	if strings.TrimSpace(testRunID) == "" {
-		return errors.New("testRunID is required for cleanup")
+	if testRunID == "" || testRunID != url.PathEscape(testRunID) {
+		return fmt.Errorf("invalid testRunID for cleanup: %q", testRunID)
 	}
 	if testRunID == "default" {
 		return errors.New("refusing to clean up default terraform workspace")
