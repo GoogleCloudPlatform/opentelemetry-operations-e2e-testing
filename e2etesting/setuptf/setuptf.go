@@ -104,7 +104,7 @@ func tfStateBucket(projectID string) string {
 func initCommand(ctx context.Context, projectID string) *exec.Cmd {
 	return exec.CommandContext(
 		ctx,
-		"terraform",
+		"tofu",
 		"init",
 		"-input=false",
 		fmt.Sprintf("-backend-config=bucket=%v", tfStateBucket(projectID)),
@@ -142,11 +142,11 @@ func SetupTf(
 	logger.Printf("Running %s with image: %s\n", tfDir, tfVars["image"])
 
 	// Create new terraform workspace
-	cmd = exec.CommandContext(ctx, "terraform", "workspace", "new", testRunID)
+	cmd = exec.CommandContext(ctx, "tofu", "workspace", "new", testRunID)
 	cmd.Dir = tfDir
 	if err := runWithOutput(cmd, logger); err != nil {
 		// try to switch to workspace if it already exists
-		cmd = exec.CommandContext(ctx, "terraform", "workspace", "select", testRunID)
+		cmd = exec.CommandContext(ctx, "tofu", "workspace", "select", testRunID)
 		cmd.Dir = tfDir
 
 		if err := runWithOutput(cmd, logger); err != nil {
@@ -157,7 +157,7 @@ func SetupTf(
 	// Run terraform apply
 	cmd = exec.CommandContext(
 		ctx,
-		"terraform",
+		"tofu",
 		"apply",
 		"-input=false",
 		"-auto-approve",
@@ -169,7 +169,7 @@ func SetupTf(
 	}
 
 	// Run terraform output
-	cmd = exec.CommandContext(ctx, "terraform", "output", "-json")
+	cmd = exec.CommandContext(ctx, "tofu", "output", "-json")
 	cmd.Dir = tfDir
 	out, err := cmd.Output()
 	if err != nil {
@@ -220,7 +220,7 @@ func applyPersistent(
 	}
 
 	// Select default terraform workspace
-	cmd = exec.CommandContext(ctx, "terraform", "workspace", "select", "default")
+	cmd = exec.CommandContext(ctx, "tofu", "workspace", "select", "default")
 	cmd.Dir = tfPersistentDir
 	if err := runWithOutput(cmd, logger); err != nil {
 		return err
@@ -229,7 +229,7 @@ func applyPersistent(
 	// Run terraform apply
 	cmd = exec.CommandContext(
 		ctx,
-		"terraform",
+		"tofu",
 		"apply",
 		"-input=false",
 		// lock may not be acquired immediately in CI if there are multiple
@@ -257,14 +257,14 @@ func deleteWorkspace(
 	logger *log.Logger,
 ) {
 	// first, switch to default terraform workspace
-	cmd := exec.CommandContext(ctx, "terraform", "workspace", "select", "default")
+	cmd := exec.CommandContext(ctx, "tofu", "workspace", "select", "default")
 	cmd.Dir = tfDir
 	if err := runWithOutput(cmd, logger); err != nil {
 		logger.Panic(err)
 	}
 
 	// issue delete
-	cmd = exec.CommandContext(ctx, "terraform", "workspace", "delete", testRunID)
+	cmd = exec.CommandContext(ctx, "tofu", "workspace", "delete", testRunID)
 	cmd.Dir = tfDir
 	if err := runWithOutput(cmd, logger); err != nil {
 		logger.Panic(err)
@@ -342,7 +342,7 @@ func CleanupTf(
 	}
 
 	// Switch to target workspace
-	cmd = exec.CommandContext(ctx, "terraform", "workspace", "select", testRunID)
+	cmd = exec.CommandContext(ctx, "tofu", "workspace", "select", testRunID)
 	cmd.Dir = tfDir
 	if err := runWithOutput(cmd, logger); err != nil {
 		logger.Printf("error cleaning up terraform (workspace select %s) in %s: %v", testRunID, tfDir, err)
@@ -352,7 +352,7 @@ func CleanupTf(
 	// Run terraform destroy
 	cmd = exec.CommandContext(
 		ctx,
-		"terraform",
+		"tofu",
 		"destroy",
 		"-input=false",
 		"-auto-approve",
