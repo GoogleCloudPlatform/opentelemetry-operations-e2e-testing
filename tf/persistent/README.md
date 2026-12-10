@@ -1,25 +1,25 @@
 ## Persistent testing resources
 
-This module is for creating resources that should be persistent across tests. There are no automated tests for the terraform files in this directory. 
+This module is for creating resources that should be persistent across tests. There are no automated tests for the OpenTofu files in this directory.
 
-Most of the resources used by these tests are set up and torn down for each test run. There are however some persistent resources which are managed by terraform (under [tf/persistent](../persistent/)) in the default terraform workspace:
+Most of the resources used by these tests are set up and torn down for each test run. There are however some persistent resources which are managed by OpenTofu (under [tf/persistent](../persistent/)) in the default workspace:
 
 - The GKE cluster (e2etest-default) for running test pods.
 - The Cloud Build CI Triggers for each repo.
 - The default service for the created GAE application.
 
-If you want to modify any of the persistent resources, update the terraform configs and [apply](#apply) them, rather than changing them directly in
-cloud console UI. If anything goes wrong, [apply](#apply) the terraform configs to get
+If you want to modify any of the persistent resources, update the OpenTofu configs and [apply](#apply) them, rather than changing them directly in
+cloud console UI. If anything goes wrong, [apply](#apply) the OpenTofu configs to get
 them back to the desired state.
 
 ### Apply
 
 The test runner has a convenience command `apply-persistent` which executes
-`terraform apply` on the persistent resources. This command will show you
+`tofu apply` on the persistent resources. This command will show you
 changes it would make and then ask for your confirmation before executing. It
 should be idempotent.
 
-Before you apply the persistent resources, make sure that you have built the docker image so that the changes in the terraform scripts can be reflected - 
+Before you apply the persistent resources, make sure that you have built the docker image so that the changes in the OpenTofu scripts can be reflected -
 
 ```bash
 # Build docker image of the test runner with latest changes
@@ -113,4 +113,4 @@ Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
 ```
 
 #### Miscellaneous Notes
- - Any IAM related changes like roles and permissions, should not be provided through the terraform scripts here. 
+ - Any IAM related changes like roles and permissions, should not be provided through the OpenTofu scripts here.
