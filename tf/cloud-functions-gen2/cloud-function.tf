@@ -14,7 +14,7 @@
 
 resource "google_cloudfunctions2_function" "function" {
   name     = "e2etest-${terraform.workspace}"
-  location = "us-central1"
+  location = var.region
 
   timeouts {
     create = "5m"
@@ -45,7 +45,7 @@ resource "google_cloudfunctions2_function" "function" {
   }
 
   event_trigger {
-    trigger_region = "us-central1"
+    trigger_region = var.region
     event_type     = "google.cloud.pubsub.topic.v1.messagePublished"
     pubsub_topic   = module.pubsub.info.request_topic.topic_id
     retry_policy   = "RETRY_POLICY_RETRY"

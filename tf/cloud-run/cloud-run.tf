@@ -14,7 +14,7 @@
 
 resource "google_cloud_run_service" "default" {
   name     = "e2etest-${terraform.workspace}"
-  location = "us-central1"
+  location = var.region
 
   timeouts {
     create = "6m"

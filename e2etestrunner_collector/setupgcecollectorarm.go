@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting/setuptf"
@@ -26,9 +27,20 @@ import (
 
 const gceCollectorArmTfDir string = "tf/gce-collector-arm"
 
-// gceCollectorArmZones are the zones to try for the C4A VM, in order. A
-// stockout can cover a whole region, so each zone is in a different region.
+// gceCollectorArmZones are the zones to try for the C4A VM in the default
+// universe, in order. A stockout can cover a whole region, so each zone is in
+// a different region.
 var gceCollectorArmZones = []string{"us-east1-b", "us-west1-a", "us-east4-a", "us-central1-a"}
+
+func gceCollectorArmZonesForArgs(args *e2etesting.Args) []string {
+	if z := strings.TrimSpace(args.Zone); z != "" {
+		return []string{z}
+	}
+	if args.IsCustomUniverse() {
+		return []string{args.EffectiveRegion() + "-a"}
+	}
+	return gceCollectorArmZones
+}
 
 // SetupGceCollectorArm Set up the collector to run in GCE arm container. Creates a new
 // GCE VM resources, and runs the specified container image. If a zone has no
@@ -39,19 +51,30 @@ func SetupGceCollectorArm(
 	args *e2etesting.Args,
 	logger *log.Logger,
 ) (e2etesting.Cleanup, error) {
-	cleanup := func() {
-		setuptf.CleanupTf(ctx, args.ProjectID, args.TestRunID, logger)
+	baseTfVars, err := buildCollectorTfVars(args, args.GceCollectorArm.Image, targetGCEArm)
+	if err != nil {
+		return e2etesting.NoopCleanup, err
 	}
-	for _, zone := range gceCollectorArmZones {
-		_, err := setuptf.SetupTf(
+	tfOpts := collectorTfOptions(args)
+	cleanup := func() {
+		if err := setuptf.CleanupTfWithOptions(ctx, args.ProjectID, args.TestRunID, args.CommonTfVars(), tfOpts, logger); err != nil {
+			logger.Printf("cleanup failed for workspace %s: %v", args.TestRunID, err)
+		}
+	}
+	zones := gceCollectorArmZonesForArgs(args)
+	for _, zone := range zones {
+		tfVars := make(map[string]string, len(baseTfVars)+1)
+		for k, v := range baseTfVars {
+			tfVars[k] = v
+		}
+		tfVars["zone"] = zone
+		_, err := setuptf.SetupTfWithOptions(
 			ctx,
 			args.ProjectID,
 			args.TestRunID,
 			gceCollectorArmTfDir,
-			map[string]string{
-				"image": args.GceCollectorArm.Image,
-				"zone":  zone,
-			},
+			tfVars,
+			tfOpts,
 			logger,
 		)
 		if !errors.Is(err, setuptf.ErrStockout) {
@@ -60,5 +83,5 @@ func SetupGceCollectorArm(
 		}
 		logger.Printf("No capacity for the VM in %s\n", zone)
 	}
-	return cleanup, fmt.Errorf("no capacity for the VM in any of %v: %w", gceCollectorArmZones, setuptf.ErrStockout)
+	return cleanup, fmt.Errorf("no capacity for the VM in any of %v: %w", zones, setuptf.ErrStockout)
 }

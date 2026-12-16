@@ -35,6 +35,7 @@ import (
 
 	"cloud.google.com/go/pubsub"
 	"cloud.google.com/go/storage"
+	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting/setuptf"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
@@ -52,12 +53,14 @@ const (
 var ephemeralWorkspaceRe = regexp.MustCompile(`^([0-9a-f]{12}|[0-9a-f-]{36})$`)
 
 type config struct {
-	projectID   string
-	image       string
-	pubsubTopic string
-	minAge      time.Duration
-	limit       int
-	execute     bool
+	projectID      string
+	tfStateBucket  string
+	universeDomain string
+	image          string
+	pubsubTopic    string
+	minAge         time.Duration
+	limit          int
+	execute        bool
 }
 
 type workspaceTarget struct {
@@ -150,8 +153,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	clientOpt := option.WithQuotaProject(cfg.projectID)
-	storageClient, err := storage.NewClient(ctx, clientOpt)
+	clientOpts := []option.ClientOption{
+		option.WithQuotaProject(cfg.projectID),
+		option.WithUniverseDomain(cfg.universeDomain),
+	}
+	storageClient, err := storage.NewClient(ctx, clientOpts...)
 	if err != nil {
 		logger.Error("creating storage client", "err", err)
 		os.Exit(1)
@@ -160,7 +166,7 @@ func main() {
 
 	var publish cleanupPublisher
 	if cfg.execute {
-		psClient, err := pubsub.NewClient(ctx, cfg.projectID, clientOpt)
+		psClient, err := pubsub.NewClient(ctx, cfg.projectID, clientOpts...)
 		if err != nil {
 			logger.Error("creating pubsub client", "err", err)
 			os.Exit(1)
@@ -171,7 +177,7 @@ func main() {
 		publish = newPubSubPublisher(topic)
 	}
 
-	store := &gcsStore{bucket: storageClient.Bucket(cfg.projectID + "-e2e-tfstate")}
+	store := &gcsStore{bucket: storageClient.Bucket(cfg.tfStateBucket)}
 	if err := run(ctx, cfg, store, publish, logger); err != nil {
 		logger.Error("cleanup failed", "err", err)
 		os.Exit(1)
@@ -182,6 +188,8 @@ func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("cleanupworkspaces", flag.ContinueOnError)
 	var cfg config
 	fs.StringVar(&cfg.projectID, "project-id", "", "GCP project ID (required)")
+	fs.StringVar(&cfg.tfStateBucket, "tfstate-bucket", "", "Optional override for remote state GCS bucket name (defaults to sanitized <project-id>-e2e-tfstate)")
+	fs.StringVar(&cfg.universeDomain, "universe-domain", "", "Google Cloud universe domain (defaults to GOOGLE_CLOUD_UNIVERSE_DOMAIN or googleapis.com)")
 	fs.StringVar(&cfg.image, "image", "", "Test runner container image (required with --execute)")
 	fs.StringVar(&cfg.pubsubTopic, "pubsub-topic", defaultPubSubTopic, "Pub/Sub topic ID in --project-id to publish cleanup events to")
 	fs.DurationVar(&cfg.minAge, "min-age", 7*24*time.Hour, "Minimum age of state/lock objects before cleanup")
@@ -196,6 +204,20 @@ func parseFlags(args []string) (config, error) {
 	if cfg.projectID = strings.TrimSpace(cfg.projectID); cfg.projectID == "" || strings.ContainsAny(cfg.projectID, " \t\r\n") {
 		return cfg, errors.New("--project-id is required")
 	}
+	bucket, err := setuptf.TfStateBucketName(cfg.projectID, cfg.tfStateBucket)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.tfStateBucket = bucket
+	rawUD := strings.TrimSpace(cfg.universeDomain)
+	if rawUD == "" {
+		rawUD = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))
+	}
+	ud, err := setuptf.NormalizeUniverseDomain(rawUD)
+	if err != nil {
+		return cfg, fmt.Errorf("--universe-domain: %w", err)
+	}
+	cfg.universeDomain = ud
 	if cfg.image = strings.TrimSpace(cfg.image); cfg.execute && (cfg.image == "" || strings.ContainsAny(cfg.image, " \t\r\n")) {
 		return cfg, errors.New("--image is required when --execute is set")
 	}
@@ -333,7 +355,13 @@ func cleanupOne(ctx context.Context, cfg config, store stateStore, publish clean
 	if !cfg.execute {
 		prefix = "DRY-RUN: "
 	}
-	bucket := cfg.projectID + "-e2e-tfstate"
+	bucket := cfg.tfStateBucket
+	if bucket == "" {
+		var err error
+		if bucket, err = setuptf.TfStateBucketName(cfg.projectID, ""); err != nil {
+			bucket = cfg.projectID + "-e2e-tfstate"
+		}
+	}
 	wlog := logger.With("workspace", t.Name)
 
 	if t.LockObject != "" {

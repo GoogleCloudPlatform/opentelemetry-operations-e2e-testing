@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,47 +13,47 @@ import (
 	"cloud.google.com/go/logging/logadmin"
 	monitoring "cloud.google.com/go/monitoring/apiv3/v2"
 	monitoringpb "cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
+	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting"
 	"google.golang.org/api/cloudtrace/v1"
 	"google.golang.org/api/iterator"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const (
-	representativeMetric = "workload.googleapis.com/otelcol_exporter_sent_metric_points"
-	queryMaxAttempts     = 3
-)
-
 func TestMetrics(t *testing.T) {
-	ctx := context.Background()
-	c, err := monitoring.NewMetricClient(ctx)
+	mode, err := args.EffectiveMetricsMode()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if mode == e2etesting.SignalModeSkip {
+		t.Skipf("Skipping TestMetrics (metrics mode=%s)", mode)
+	}
+
+	ctx := context.Background()
+	c, err := monitoring.NewMetricClient(ctx, collectorClientOptions(args.EffectiveUniverseDomain())...)
+	if err != nil {
+		handleSignalFailure(t, mode, "Failed to create Cloud Monitoring client (universe=%q): %v", args.EffectiveUniverseDomain(), err)
+		return
+	}
 	defer c.Close()
 
-	tsList := make([]*monitoringpb.TimeSeries, 0)
-	for attempt := 1; attempt <= queryMaxAttempts; attempt++ {
+	metricType := effectiveRepresentativeMetric(&args)
+	filter := buildMetricsFilter(metricType, resourceType, labelName, args.TestRunID)
+
+	found := verifyMetrics(ctx, t, mode, args.IsCustomUniverse(), resourceType, metricType, defaultQueryRetryDelay, func(ctx context.Context) ([]*monitoringpb.TimeSeries, error) {
 		window := 10 * time.Minute
 		now := time.Now()
-		start := timestamppb.New(now.Add(-window))
-		end := timestamppb.New(now)
-		fmt.Println(fmt.Sprintf("resource.type = %q", resourceType))
-		filters := []string{
-			fmt.Sprintf("metric.type = %q", representativeMetric),
-			fmt.Sprintf("resource.type = %q", resourceType),
-			fmt.Sprintf("metric.labels.%s = %s", labelName, args.TestRunID),
-		}
-
+		fmt.Printf("resource.type = %q\n", resourceType)
 		req := &monitoringpb.ListTimeSeriesRequest{
 			Name:   "projects/" + args.ProjectID,
-			Filter: strings.Join(filters, " AND "),
+			Filter: filter,
 			Interval: &monitoringpb.TimeInterval{
-				EndTime:   end,
-				StartTime: start,
+				EndTime:   timestamppb.New(now),
+				StartTime: timestamppb.New(now.Add(-window)),
 			},
 			View: monitoringpb.ListTimeSeriesRequest_FULL,
 		}
 
+		tsList := make([]*monitoringpb.TimeSeries, 0)
 		tsIter := c.ListTimeSeries(ctx, req)
 		for {
 			series, err := tsIter.Next()
@@ -62,73 +61,73 @@ func TestMetrics(t *testing.T) {
 				break
 			}
 			if err != nil {
-				t.Fatal("Timeseries query failed with error:", err)
+				return nil, err
 			}
 			if len(series.Points) == 0 {
 				continue
 			}
 			tsList = append(tsList, series)
 		}
-		if len(tsList) == 0 {
-			continue
-		}
-		break
+		return tsList, nil
+	})
+	if found != nil {
+		fmt.Printf("Found representative metric: %v\n", found.Metric)
 	}
-
-	if len(tsList) == 0 {
-		t.Fatal(fmt.Errorf("Could not find representative metric: %q", representativeMetric))
-	}
-
-	fmt.Printf("Found representative metric: %v\n", tsList[0].Metric)
 }
 
 func TestLogging(t *testing.T) {
-	ctx := context.Background()
-	client, err := logadmin.NewClient(ctx, args.ProjectID)
+	mode, err := args.EffectiveLogsMode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now().Add(-time.Hour)
-
-	window := start.Format(time.RFC3339)
-	filter := fmt.Sprintf(`resource.type="%s" AND labels.%s="%s" AND timestamp > "%s"`, resourceType, labelName, args.TestRunID, window)
-
-	var entry *logging.Entry
-	for attempt := 1; attempt <= queryMaxAttempts; attempt++ {
-		entries := client.Entries(ctx,
-			logadmin.Filter(filter),
-		)
-
-		entry, err = entries.Next()
-		if err == nil {
-			// log found
-			break
-		}
-		time.Sleep(10 * time.Second)
+	if mode == e2etesting.SignalModeSkip {
+		t.Skipf("Skipping TestLogging (logs mode=%s)", mode)
 	}
 
+	ctx := context.Background()
+	client, err := logadmin.NewClient(ctx, args.ProjectID, collectorClientOptions(args.EffectiveUniverseDomain())...)
 	if err != nil {
-		t.Fatalf("Could not find any logs matching filter %s: %v", filter, err)
+		handleSignalFailure(t, mode, "Failed to create Cloud Logging client (universe=%q): %v", args.EffectiveUniverseDomain(), err)
+		return
 	}
-	fmt.Println(fmt.Sprintf("Entry found: %v", entry))
+	defer client.Close()
+
+	filter := buildLoggingFilter(resourceType, labelName, args.TestRunID, time.Now().Add(-time.Hour))
+	entry := verifyLogging(ctx, t, mode, args.IsCustomUniverse(), resourceType, filter, defaultQueryRetryDelay, func(ctx context.Context) (*logging.Entry, error) {
+		entries := client.Entries(ctx, logadmin.Filter(filter))
+		return entries.Next()
+	})
+	if entry != nil {
+		fmt.Printf("Entry found: %v\n", entry)
+	}
 }
 
 func TestTraces(t *testing.T) {
-	ctx := context.Background()
-	cloudService, err := cloudtrace.NewService(ctx)
+	mode, err := args.EffectiveTracesMode()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode == e2etesting.SignalModeSkip {
+		t.Skipf("Skipping TestTraces (traces mode=%s)", mode)
 	}
 
-	req := cloudService.Projects.Traces.List(args.ProjectID)
-	req.Filter(resourceFilter)
-	resp, err := req.Do()
+	ctx := context.Background()
+	cloudService, err := cloudtrace.NewService(ctx, collectorClientOptions(args.EffectiveUniverseDomain())...)
 	if err != nil {
-		t.Fatal(err)
+		handleSignalFailure(t, mode, "Failed to create Cloud Trace service (universe=%q): %v", args.EffectiveUniverseDomain(), err)
+		return
 	}
-	tracesFound := len(resp.Traces)
-	if tracesFound == 0 {
-		t.Errorf("Could not find traces with resource attribute: %s", resourceFilter)
+
+	tracesFound := verifyTraces(t, mode, resourceFilter, func() (int, error) {
+		req := cloudService.Projects.Traces.List(args.ProjectID)
+		req.Filter(resourceFilter)
+		resp, err := req.Do()
+		if err != nil {
+			return 0, err
+		}
+		return len(resp.Traces), nil
+	})
+	if tracesFound > 0 {
+		fmt.Printf("Found traces with resource attribute %s\n", resourceFilter)
 	}
-	fmt.Println(fmt.Sprintf("Found traces with resource attribute%s", resourceFilter))
 }

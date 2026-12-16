@@ -17,6 +17,7 @@ package setuptf
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,20 +27,179 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/storage"
+	"google.golang.org/api/option"
 )
 
 const (
 	tfPersistentDir          = "tf/persistent"
 	tfPersistentCollectorDir = "tf/persistent-collector"
+	defaultUniverseDomain    = "googleapis.com"
+	tfStateBucketSuffix      = "-e2e-tfstate"
+	maxGCSBucketNameLen      = 63
 	// Must stay in sync with backend "gcs" prefix in tf/common/main-common.tf.
 	tfStatePrefix                            = "terraform/state"
 	gcsCheckTimeout                          = 30 * time.Second
 	Push                    SubscriptionMode = "push"
 	Pull                    SubscriptionMode = "pull"
 )
+
+var (
+	validGCSBucketRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$`)
+	validUniverseDomainRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
+)
+
+// Options configures OpenTofu backend and universe settings for multi-universe runs.
+type Options struct {
+	// TfStateBucket optionally overrides the derived GCS remote state bucket name.
+	TfStateBucket string
+	// UniverseDomain optionally sets the target Google Cloud universe domain
+	// (e.g. "apis-example.goog"). Empty or "googleapis.com" targets the default universe.
+	UniverseDomain string
+}
+
+// TfStateBucketName resolves a valid GCS bucket name for OpenTofu remote state.
+// If override is non-empty, it is validated and returned directly.
+// Otherwise, projectID is sanitized so domain-scoped project IDs containing ':'
+// (such as "example-org:my-project") produce valid GCS bucket names while
+// preserving "<projectID>-e2e-tfstate" unchanged for standard project IDs.
+func TfStateBucketName(projectID, override string) (string, error) {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		if !validGCSBucketRe.MatchString(trimmed) || strings.Contains(trimmed, "..") {
+			return "", fmt.Errorf("invalid tfstate bucket override %q: must be 3-63 chars matching %s without consecutive dots", trimmed, validGCSBucketRe.String())
+		}
+		return trimmed, nil
+	}
+
+	raw := strings.TrimSpace(projectID)
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range strings.ToLower(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	sanitized := strings.Trim(b.String(), "-")
+	if sanitized == "" {
+		return "", fmt.Errorf("cannot derive tfstate bucket name from project ID %q", projectID)
+	}
+
+	if len(sanitized)+len(tfStateBucketSuffix) <= maxGCSBucketNameLen {
+		return sanitized + tfStateBucketSuffix, nil
+	}
+
+	sum := sha256.Sum256([]byte(raw))
+	hashSuffix := fmt.Sprintf("%x", sum)[:8]
+	maxPrefixLen := maxGCSBucketNameLen - len(tfStateBucketSuffix) - len(hashSuffix) - 1
+	prefix := strings.TrimRight(sanitized[:maxPrefixLen], "-")
+	if prefix == "" {
+		return hashSuffix + tfStateBucketSuffix, nil
+	}
+	return fmt.Sprintf("%s-%s%s", prefix, hashSuffix, tfStateBucketSuffix), nil
+}
+
+// NormalizeUniverseDomain trims, lowercases, and validates a Google Cloud
+// universe domain string. Empty input defaults to "googleapis.com".
+func NormalizeUniverseDomain(raw string) (string, error) {
+	ud := strings.ToLower(strings.TrimSpace(raw))
+	if ud == "" {
+		return defaultUniverseDomain, nil
+	}
+	if len(ud) > 253 || !validUniverseDomainRe.MatchString(ud) {
+		return "", fmt.Errorf("invalid universe domain %q: expected a bare DNS domain such as googleapis.com", raw)
+	}
+	labels := strings.Split(ud, ".")
+	for _, label := range labels {
+		if len(label) > 63 {
+			return "", fmt.Errorf("invalid universe domain %q: DNS label %q exceeds 63 characters", raw, label)
+		}
+	}
+	// Per RFC 3696 section 2, top-level domain labels must not be all-numeric
+	// (which also rejects IPv4 address literals such as 127.0.0.1).
+	tld := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < '0' || tld[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return "", fmt.Errorf("invalid universe domain %q: top-level domain must not be all-numeric", raw)
+	}
+	return ud, nil
+}
+
+func resolveUniverseDomain(opts Options, tfVars map[string]string) string {
+	if ud := strings.ToLower(strings.TrimSpace(opts.UniverseDomain)); ud != "" {
+		return ud
+	}
+	if tfVars != nil {
+		if ud := strings.ToLower(strings.TrimSpace(tfVars["universe_domain"])); ud != "" {
+			return ud
+		}
+	}
+	if ud := strings.ToLower(strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))); ud != "" {
+		return ud
+	}
+	return defaultUniverseDomain
+}
+
+func isCustomUniverse(universeDomain string) bool {
+	ud := strings.ToLower(strings.TrimSpace(universeDomain))
+	return ud != "" && ud != defaultUniverseDomain
+}
+
+func withUniverseTfVar(tfVars map[string]string, universeDomain string) map[string]string {
+	ud := strings.ToLower(strings.TrimSpace(universeDomain))
+	if !isCustomUniverse(ud) {
+		return tfVars
+	}
+	if tfVars != nil && strings.TrimSpace(tfVars["universe_domain"]) != "" {
+		return tfVars
+	}
+	copied := make(map[string]string, len(tfVars)+1)
+	for k, v := range tfVars {
+		copied[k] = v
+	}
+	copied["universe_domain"] = ud
+	return copied
+}
+
+func applyUniverseEnv(cmd *exec.Cmd, universeDomain string) {
+	custom := isCustomUniverse(universeDomain)
+	if !custom && cmd.Env == nil &&
+		os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN") == "" &&
+		os.Getenv("GOOGLE_BACKEND_UNIVERSE_DOMAIN") == "" &&
+		os.Getenv("GOOGLE_STORAGE_CUSTOM_ENDPOINT") == "" &&
+		os.Getenv("GOOGLE_BACKEND_STORAGE_CUSTOM_ENDPOINT") == "" {
+		return
+	}
+	base := cmd.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	filtered := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GOOGLE_CLOUD_UNIVERSE_DOMAIN=") ||
+			strings.HasPrefix(kv, "GOOGLE_BACKEND_UNIVERSE_DOMAIN=") ||
+			strings.HasPrefix(kv, "GOOGLE_STORAGE_CUSTOM_ENDPOINT=") ||
+			strings.HasPrefix(kv, "GOOGLE_BACKEND_STORAGE_CUSTOM_ENDPOINT=") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	if custom {
+		filtered = append(filtered, "GOOGLE_CLOUD_UNIVERSE_DOMAIN="+strings.ToLower(strings.TrimSpace(universeDomain)))
+	}
+	cmd.Env = filtered
+}
 
 type SubscriptionMode string
 
@@ -97,43 +257,76 @@ func runApply(cmd *exec.Cmd, logger *log.Logger) error {
 	return nil
 }
 
-func tfStateBucket(projectID string) string {
-	return fmt.Sprintf("%v-e2e-tfstate", projectID)
-}
-
-func initCommand(ctx context.Context, projectID string) *exec.Cmd {
-	return exec.CommandContext(
-		ctx,
-		"tofu",
+func initCommand(ctx context.Context, projectID string, opts Options) (*exec.Cmd, error) {
+	bucket, err := TfStateBucketName(projectID, opts.TfStateBucket)
+	if err != nil {
+		return nil, err
+	}
+	ud, err := NormalizeUniverseDomain(opts.UniverseDomain)
+	if err != nil {
+		return nil, err
+	}
+	cmdArgs := []string{
 		"init",
 		"-input=false",
-		fmt.Sprintf("-backend-config=bucket=%v", tfStateBucket(projectID)),
-	)
+		"-reconfigure",
+		fmt.Sprintf("-backend-config=bucket=%s", bucket),
+	}
+	if isCustomUniverse(ud) {
+		cmdArgs = append(
+			cmdArgs,
+			fmt.Sprintf("-backend-config=universe_domain=%s", ud),
+			fmt.Sprintf("-backend-config=storage_custom_endpoint=https://storage.%s/storage/v1/", ud),
+		)
+	}
+	cmd := exec.CommandContext(ctx, "tofu", cmdArgs...)
+	applyUniverseEnv(cmd, ud)
+	return cmd, nil
 }
 
-// Runs the sequence of terraform commands most environments need, returns the
-// parsed PubsubInfo from `terraform output -json`.
+// Runs the sequence of OpenTofu commands most environments need, returns the
+// parsed PubsubInfo from `tofu output -json`.
 //
-// 1. Run terraform init
-// 2. Create a new terraform workspace for the test run ID
-// 3. Run terraform apply
-// 4. Get output results from terraform output
+// 1. Run tofu init
+// 2. Create a new workspace for the test run ID
+// 3. Run tofu apply
+// 4. Get output results from tofu output
 //
-// If terraform apply fails because of a GCE stockout, the returned error wraps
+// If tofu apply fails because of a GCE stockout, the returned error wraps
 // ErrStockout, so callers can retry in another zone.
-//
-// Cleanup method runs terraform destroy and then deletes the workspace.
 func SetupTf(
 	ctx context.Context,
 	projectID string,
 	testRunID string,
-	tfDir string, // the Dir to set when running terraform commands in e.g. tf/gke
-	tfVars map[string]string, // key-values for terraform input vars to send to terraform
+	tfDir string, // the Dir to set when running tofu commands in e.g. tf/gke
+	tfVars map[string]string, // key-values for input vars to send to tofu
 	logger *log.Logger,
 ) (*PubsubInfo, error) {
+	return SetupTfWithOptions(ctx, projectID, testRunID, tfDir, tfVars, Options{}, logger)
+}
+
+// SetupTfWithOptions runs the OpenTofu lifecycle with explicit backend and
+// universe options (for custom universes or explicit remote state buckets).
+func SetupTfWithOptions(
+	ctx context.Context,
+	projectID string,
+	testRunID string,
+	tfDir string,
+	tfVars map[string]string,
+	opts Options,
+	logger *log.Logger,
+) (*PubsubInfo, error) {
+	ud, err := NormalizeUniverseDomain(resolveUniverseDomain(opts, tfVars))
+	if err != nil {
+		return nil, err
+	}
+	opts.UniverseDomain = ud
+	tfVars = withUniverseTfVar(tfVars, ud)
 	tfVarArgs := tfVarMapToArgs(projectID, tfVars)
-	cmd := initCommand(ctx, projectID)
-	cmd.Args = append(cmd.Args, tfVarArgs...)
+	cmd, err := initCommand(ctx, projectID, opts)
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = tfDir
 	if err := runWithOutput(cmd, logger); err != nil {
 		return nil, err
@@ -141,20 +334,22 @@ func SetupTf(
 
 	logger.Printf("Running %s with image: %s\n", tfDir, tfVars["image"])
 
-	// Create new terraform workspace
+	// Create new workspace
 	cmd = exec.CommandContext(ctx, "tofu", "workspace", "new", testRunID)
 	cmd.Dir = tfDir
+	applyUniverseEnv(cmd, opts.UniverseDomain)
 	if err := runWithOutput(cmd, logger); err != nil {
 		// try to switch to workspace if it already exists
 		cmd = exec.CommandContext(ctx, "tofu", "workspace", "select", testRunID)
 		cmd.Dir = tfDir
+		applyUniverseEnv(cmd, opts.UniverseDomain)
 
 		if err := runWithOutput(cmd, logger); err != nil {
 			return nil, err
 		}
 	}
 
-	// Run terraform apply
+	// Run tofu apply
 	cmd = exec.CommandContext(
 		ctx,
 		"tofu",
@@ -164,13 +359,15 @@ func SetupTf(
 	)
 	cmd.Args = append(cmd.Args, tfVarArgs...)
 	cmd.Dir = tfDir
+	applyUniverseEnv(cmd, opts.UniverseDomain)
 	if err := runApply(cmd, logger); err != nil {
 		return nil, err
 	}
 
-	// Run terraform output
+	// Run tofu output
 	cmd = exec.CommandContext(ctx, "tofu", "output", "-json")
 	cmd.Dir = tfDir
+	applyUniverseEnv(cmd, opts.UniverseDomain)
 	out, err := cmd.Output()
 	if err != nil {
 		logger.Println(err)
@@ -190,7 +387,18 @@ func ApplyPersistent(
 	autoApprove bool,
 	logger *log.Logger,
 ) error {
-	return applyPersistent(ctx, projectID, autoApprove, logger, tfPersistentDir)
+	return applyPersistent(ctx, projectID, autoApprove, nil, Options{}, logger, tfPersistentDir)
+}
+
+func ApplyPersistentWithOptions(
+	ctx context.Context,
+	projectID string,
+	autoApprove bool,
+	tfVars map[string]string,
+	opts Options,
+	logger *log.Logger,
+) error {
+	return applyPersistent(ctx, projectID, autoApprove, tfVars, opts, logger, tfPersistentDir)
 }
 
 func ApplyPersistentCollector(
@@ -199,34 +407,57 @@ func ApplyPersistentCollector(
 	autoApprove bool,
 	logger *log.Logger,
 ) error {
-	return applyPersistent(ctx, projectID, autoApprove, logger, tfPersistentCollectorDir)
+	return applyPersistent(ctx, projectID, autoApprove, nil, Options{}, logger, tfPersistentCollectorDir)
 }
 
-// Create persistent resources (in tf/persistent) that are used across tests. No
-// cleanup is required
+func ApplyPersistentCollectorWithOptions(
+	ctx context.Context,
+	projectID string,
+	autoApprove bool,
+	tfVars map[string]string,
+	opts Options,
+	logger *log.Logger,
+) error {
+	return applyPersistent(ctx, projectID, autoApprove, tfVars, opts, logger, tfPersistentCollectorDir)
+}
+
+// Create persistent resources (in tf/persistent or tf/persistent-collector)
+// that are used across tests. No cleanup is required.
 func applyPersistent(
 	ctx context.Context,
 	projectID string,
 	autoApprove bool,
+	tfVars map[string]string,
+	opts Options,
 	logger *log.Logger,
 	persistentDir string,
 ) error {
+	ud, err := NormalizeUniverseDomain(resolveUniverseDomain(opts, tfVars))
+	if err != nil {
+		return err
+	}
+	opts.UniverseDomain = ud
+	tfVars = withUniverseTfVar(tfVars, ud)
 	logger.Println("Applying any changes to persistent resources")
-	// Run terraform init
-	cmd := initCommand(ctx, projectID)
+	// Run tofu init
+	cmd, err := initCommand(ctx, projectID, opts)
+	if err != nil {
+		return err
+	}
 	cmd.Dir = persistentDir
 	if err := runWithOutput(cmd, logger); err != nil {
 		return err
 	}
 
-	// Select default terraform workspace
+	// Select default workspace
 	cmd = exec.CommandContext(ctx, "tofu", "workspace", "select", "default")
-	cmd.Dir = tfPersistentDir
+	cmd.Dir = persistentDir
+	applyUniverseEnv(cmd, opts.UniverseDomain)
 	if err := runWithOutput(cmd, logger); err != nil {
 		return err
 	}
 
-	// Run terraform apply
+	// Run tofu apply
 	cmd = exec.CommandContext(
 		ctx,
 		"tofu",
@@ -235,14 +466,15 @@ func applyPersistent(
 		// lock may not be acquired immediately in CI if there are multiple
 		// jobs, but should only be a short wait
 		"-lock-timeout=10m",
-		fmt.Sprintf("-var=project_id=%v", projectID),
 	)
+	cmd.Args = append(cmd.Args, tfVarMapToArgs(projectID, tfVars)...)
 	if autoApprove {
 		cmd.Args = append(cmd.Args, "-auto-approve")
 	} else {
 		cmd.Stdin = os.Stdin
 	}
-	cmd.Dir = tfPersistentDir
+	cmd.Dir = persistentDir
+	applyUniverseEnv(cmd, opts.UniverseDomain)
 	if err := runWithOutput(cmd, logger); err != nil {
 		return err
 	}
@@ -253,12 +485,14 @@ func applyPersistent(
 func deleteWorkspace(
 	ctx context.Context,
 	testRunID string,
-	tfDir string, // the Dir to set when running terraform commands in e.g. tf/gke
+	tfDir string, // the Dir to set when running tofu commands in e.g. tf/gke
+	universeDomain string,
 	logger *log.Logger,
 ) {
-	// first, switch to default terraform workspace
+	// first, switch to default workspace
 	cmd := exec.CommandContext(ctx, "tofu", "workspace", "select", "default")
 	cmd.Dir = tfDir
+	applyUniverseEnv(cmd, universeDomain)
 	if err := runWithOutput(cmd, logger); err != nil {
 		logger.Panic(err)
 	}
@@ -266,6 +500,7 @@ func deleteWorkspace(
 	// issue delete
 	cmd = exec.CommandContext(ctx, "tofu", "workspace", "delete", testRunID)
 	cmd.Dir = tfDir
+	applyUniverseEnv(cmd, universeDomain)
 	if err := runWithOutput(cmd, logger); err != nil {
 		logger.Panic(err)
 	}
@@ -276,38 +511,84 @@ func tfVarMapToArgs(
 	tfVars map[string]string,
 ) []string {
 	tfVarArgs := []string{fmt.Sprintf("-var=project_id=%v", projectID)}
-	for k, v := range tfVars {
-		tfVarArgs = append(tfVarArgs, fmt.Sprintf("-var=%v=%v", k, v))
+	keys := make([]string, 0, len(tfVars))
+	for k := range tfVars {
+		if k == "project_id" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		tfVarArgs = append(tfVarArgs, fmt.Sprintf("-var=%v=%v", k, tfVars[k]))
 	}
 	return tfVarArgs
 }
 
-// gcsWorkspaceExists checks whether the Terraform workspace still exists by
+func storageClientOptions(universeDomain string) []option.ClientOption {
+	ud := strings.ToLower(strings.TrimSpace(universeDomain))
+	if ud == "" {
+		ud = defaultUniverseDomain
+	}
+	return []option.ClientOption{
+		option.WithUniverseDomain(ud),
+	}
+}
+
+func workspaceHasKubernetesResources(stateListOutput string) bool {
+	for _, line := range strings.Split(stateListOutput, "\n") {
+		addr := strings.TrimSpace(line)
+		if addr == "" {
+			continue
+		}
+		for _, part := range strings.Split(addr, ".") {
+			if strings.HasPrefix(part, "kubernetes_") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func newStorageClient(ctx context.Context, universeDomain string, extraOpts ...option.ClientOption) (*storage.Client, error) {
+	opts := append(storageClientOptions(universeDomain), extraOpts...)
+	return storage.NewClient(ctx, opts...)
+}
+
+// gcsWorkspaceExists checks whether the OpenTofu workspace still exists by
 // reading the GCS backend state object. Note that GCS maps any HTTP 404
 // (including a nonexistent bucket) to storage.ErrObjectNotExist.
-func gcsWorkspaceExists(ctx context.Context, projectID, testRunID string) (bool, error) {
+func gcsWorkspaceExists(ctx context.Context, projectID, testRunID string, opts Options) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, gcsCheckTimeout)
 	defer cancel()
 
-	client, err := storage.NewClient(ctx)
+	bucket, err := TfStateBucketName(projectID, opts.TfStateBucket)
+	if err != nil {
+		return false, err
+	}
+
+	ud, err := NormalizeUniverseDomain(resolveUniverseDomain(opts, nil))
+	if err != nil {
+		return false, err
+	}
+	client, err := newStorageClient(ctx, ud)
 	if err != nil {
 		return false, fmt.Errorf("creating storage client: %w", err)
 	}
 	defer client.Close()
 
-	bucket := tfStateBucket(projectID)
 	object := fmt.Sprintf("%s/%s.tfstate", tfStatePrefix, testRunID)
 	_, err = client.Bucket(bucket).Object(object).Attrs(ctx)
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("checking terraform state object gs://%s/%s: %w", bucket, object, err)
+		return false, fmt.Errorf("checking state object gs://%s/%s: %w", bucket, object, err)
 	}
 	return true, nil
 }
 
-// CleanupTf destroys resources and deletes the Terraform workspace. If the
+// CleanupTf destroys resources and deletes the OpenTofu workspace. If the
 // workspace does not exist, it is a no-op and returns nil.
 func CleanupTf(
 	ctx context.Context,
@@ -315,41 +596,82 @@ func CleanupTf(
 	testRunID string,
 	logger *log.Logger,
 ) error {
+	return CleanupTfWithOptions(ctx, projectID, testRunID, nil, Options{}, logger)
+}
+
+// CleanupTfWithOptions destroys resources and deletes the OpenTofu workspace
+// using explicit input variables and backend/universe options.
+func CleanupTfWithOptions(
+	ctx context.Context,
+	projectID string,
+	testRunID string,
+	tfVars map[string]string,
+	opts Options,
+	logger *log.Logger,
+) error {
 	if testRunID == "" || testRunID != url.PathEscape(testRunID) {
 		return fmt.Errorf("invalid testRunID for cleanup: %q", testRunID)
 	}
 	if testRunID == "default" {
-		return errors.New("refusing to clean up default terraform workspace")
+		return errors.New("refusing to clean up default workspace")
 	}
 
-	exists, err := gcsWorkspaceExists(ctx, projectID, testRunID)
+	ud, err := NormalizeUniverseDomain(resolveUniverseDomain(opts, tfVars))
 	if err != nil {
-		logger.Printf("error checking if terraform workspace %s exists: %v", testRunID, err)
+		return err
+	}
+	opts.UniverseDomain = ud
+	tfVars = withUniverseTfVar(tfVars, ud)
+	exists, err := gcsWorkspaceExists(ctx, projectID, testRunID, opts)
+	if err != nil {
+		logger.Printf("error checking if workspace %s exists: %v", testRunID, err)
 		return err
 	}
 	if !exists {
-		logger.Printf("Terraform workspace %s does not exist; skipping cleanup", testRunID)
+		logger.Printf("Workspace %s does not exist; skipping cleanup", testRunID)
 		return nil
 	}
 
 	const tfDir = "tf/destroy"
-	tfVarArgs := []string{fmt.Sprintf("-var=project_id=%s", projectID)}
-	cmd := initCommand(ctx, projectID)
+	cmd, err := initCommand(ctx, projectID, opts)
+	if err != nil {
+		return err
+	}
 	cmd.Dir = tfDir
 	if err := runWithOutput(cmd, logger); err != nil {
-		logger.Printf("error cleaning up terraform (init) in %s: %v", tfDir, err)
+		logger.Printf("error cleaning up (init) in %s: %v", tfDir, err)
 		return err
 	}
 
 	// Switch to target workspace
 	cmd = exec.CommandContext(ctx, "tofu", "workspace", "select", testRunID)
 	cmd.Dir = tfDir
+	applyUniverseEnv(cmd, opts.UniverseDomain)
 	if err := runWithOutput(cmd, logger); err != nil {
-		logger.Printf("error cleaning up terraform (workspace select %s) in %s: %v", testRunID, tfDir, err)
+		logger.Printf("error cleaning up (workspace select %s) in %s: %v", testRunID, tfDir, err)
 		return err
 	}
 
-	// Run terraform destroy
+	destroyVars := tfVars
+	if _, explicit := destroyVars["enable_kubernetes_provider"]; !explicit {
+		stateCmd := exec.CommandContext(ctx, "tofu", "state", "list")
+		stateCmd.Dir = tfDir
+		applyUniverseEnv(stateCmd, opts.UniverseDomain)
+		stateOut, stateErr := stateCmd.Output()
+		if stateErr != nil {
+			logger.Printf("warning: failed to inspect workspace %s state before destroy; keeping kubernetes provider enabled: %v", testRunID, stateErr)
+		} else if !workspaceHasKubernetesResources(string(stateOut)) {
+			copied := make(map[string]string, len(destroyVars)+1)
+			for k, v := range destroyVars {
+				copied[k] = v
+			}
+			copied["enable_kubernetes_provider"] = "false"
+			destroyVars = copied
+		}
+	}
+	tfVarArgs := tfVarMapToArgs(projectID, destroyVars)
+
+	// Run tofu destroy
 	cmd = exec.CommandContext(
 		ctx,
 		"tofu",
@@ -359,12 +681,13 @@ func CleanupTf(
 	)
 	cmd.Args = append(cmd.Args, tfVarArgs...)
 	cmd.Dir = tfDir
+	applyUniverseEnv(cmd, opts.UniverseDomain)
 	if err := runWithOutput(cmd, logger); err != nil {
-		logger.Printf("error cleaning up terraform (destroy) in %s: %v", tfDir, err)
+		logger.Printf("error cleaning up (destroy) in %s: %v", tfDir, err)
 		return err
 	}
 
-	deleteWorkspace(ctx, testRunID, tfDir, logger)
+	deleteWorkspace(ctx, testRunID, tfDir, opts.UniverseDomain, logger)
 
 	return nil
 }

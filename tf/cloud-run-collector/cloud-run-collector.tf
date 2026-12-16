@@ -14,7 +14,7 @@
 
 resource "google_cloud_run_service" "default" {
   name     = "e2etest-${terraform.workspace}"
-  location = "us-central1"
+  location = var.region
 
   timeouts {
     create = "6m"
@@ -56,10 +56,34 @@ resource "google_cloud_run_service" "default" {
 }
 
 module "otel_config" {
-  source      = "../modules/otel-config"
-  test_run_id = terraform.workspace
+  source          = "../modules/otel-config"
+  test_run_id     = terraform.workspace
+  project_id      = var.project_id
+  universe_domain = var.universe_domain
+  enable_logs     = var.enable_logs
+  enable_metrics  = var.enable_metrics
+  enable_traces   = var.enable_traces
 }
 
 variable "image" {
-  type = string
+  type        = string
+  description = "Collector container image to deploy."
+}
+
+variable "enable_logs" {
+  type        = bool
+  default     = true
+  description = "Whether to enable the collector logs pipeline."
+}
+
+variable "enable_metrics" {
+  type        = bool
+  default     = true
+  description = "Whether to enable the collector metrics pipeline."
+}
+
+variable "enable_traces" {
+  type        = bool
+  default     = null
+  description = "Whether to enable the collector traces pipeline (defaults to true on googleapis.com, false in custom universes)."
 }

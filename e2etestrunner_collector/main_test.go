@@ -3,7 +3,10 @@
 package e2etestrunner_collector
 
 import (
+	"context"
 	"fmt"
+	"log"
+	"os"
 	"testing"
 	"time"
 
@@ -19,10 +22,25 @@ var (
 	resourceFilter string
 )
 
+func applyPersistentCollector(ctx context.Context, args *e2etesting.Args, logger *log.Logger) error {
+	return setuptf.ApplyPersistentCollectorWithOptions(
+		ctx,
+		args.ProjectID,
+		args.ApplyPersistent.AutoApprove,
+		args.CommonTfVars(),
+		collectorTfOptions(args),
+		logger,
+	)
+}
+
 func TestMain(m *testing.M) {
-	logger, ctx, shouldExit := e2etesting.InitTestMain(&args, setuptf.ApplyPersistentCollector)
+	os.Exit(runMain(m))
+}
+
+func runMain(m *testing.M) int {
+	logger, ctx, shouldExit := e2etesting.InitTestMain(&args, applyPersistentCollector)
 	if shouldExit {
-		return
+		return 0
 	}
 	resourceFilter = fmt.Sprintf("otelcol_google_e2e:%s", args.TestRunID)
 	var setupFunc e2etesting.SetupCollectorFunc
@@ -42,6 +60,8 @@ func TestMain(m *testing.M) {
 	case args.CloudRunCollector != nil:
 		setupFunc = SetupCloudRunCollector
 		resourceType = "generic_task"
+	default:
+		logger.Fatalf("unsupported subcommand for e2etestrunner_collector")
 	}
 	cleanup, err := setupFunc(ctx, &args, logger)
 
@@ -59,6 +79,7 @@ func TestMain(m *testing.M) {
 	time.Sleep(args.HealthCheckTimeout)
 	// Run tests
 	logger.Print(e2etesting.BeginOutputArt)
-	m.Run()
+	code := m.Run()
 	logger.Print(e2etesting.EndOutputArt)
+	return code
 }
