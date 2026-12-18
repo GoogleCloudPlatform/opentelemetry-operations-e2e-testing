@@ -19,6 +19,7 @@ package e2etestrunner
 
 import (
 	"context"
+	"log"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting"
@@ -32,8 +33,19 @@ var (
 	testServerClient *testclient.Client
 )
 
+func applyPersistent(ctx context.Context, args *e2etesting.Args, logger *log.Logger) error {
+	return setuptf.ApplyPersistentWithOptions(
+		ctx,
+		args.ProjectID,
+		args.ApplyPersistent.AutoApprove,
+		args.CommonTfVars(),
+		args.TfOptions(),
+		logger,
+	)
+}
+
 func TestMain(m *testing.M) {
-	logger, ctx, shouldExit := e2etesting.InitTestMain(&args, setuptf.ApplyPersistent)
+	logger, ctx, shouldExit := e2etesting.InitTestMain(&args, applyPersistent)
 	if shouldExit {
 		return
 	}

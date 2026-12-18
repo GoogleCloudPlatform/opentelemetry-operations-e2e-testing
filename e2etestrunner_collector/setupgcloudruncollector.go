@@ -32,17 +32,23 @@ func SetupCloudRunCollector(
 	args *e2etesting.Args,
 	logger *log.Logger,
 ) (e2etesting.Cleanup, error) {
-	cleanup := func() {
-		setuptf.CleanupTf(ctx, args.ProjectID, args.TestRunID, logger)
+	tfVars, err := buildCollectorTfVars(args, args.CloudRunCollector.Image, targetCloudRun)
+	if err != nil {
+		return e2etesting.NoopCleanup, err
 	}
-	_, err := setuptf.SetupTf(
+	tfOpts := collectorTfOptions(args)
+	cleanup := func() {
+		if err := setuptf.CleanupTfWithOptions(ctx, args.ProjectID, args.TestRunID, args.CommonTfVars(), tfOpts, logger); err != nil {
+			logger.Printf("cleanup failed for workspace %s: %v", args.TestRunID, err)
+		}
+	}
+	_, err = setuptf.SetupTfWithOptions(
 		ctx,
 		args.ProjectID,
 		args.TestRunID,
 		cloudRunCollectorTfDir,
-		map[string]string{
-			"image": args.CloudRunCollector.Image,
-		},
+		tfVars,
+		tfOpts,
 		logger,
 	)
 	return cleanup, err

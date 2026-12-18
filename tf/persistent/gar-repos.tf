@@ -15,7 +15,7 @@
 // The e2e test runner in this repo is published to this repo as are the instrumented test
 // servers built during CI in each tested repo
 resource "google_artifact_registry_repository" "e2e_testing" {
-  location      = "us-central1"
+  location      = var.region
   repository_id = "e2e-testing"
   description   = "Docker repo containing images for e2e testing"
   format        = "DOCKER"

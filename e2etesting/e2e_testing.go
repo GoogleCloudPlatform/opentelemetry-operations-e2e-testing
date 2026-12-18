@@ -17,6 +17,7 @@ package e2etesting
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"math/rand"
 	"os"
@@ -27,6 +28,39 @@ import (
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etestrunner/testclient"
 	"github.com/alexflint/go-arg"
 )
+
+const (
+	DefaultUniverseDomain = "googleapis.com"
+	DefaultRegion         = "us-central1"
+)
+
+// SignalMode controls how a telemetry signal (logs, metrics, traces) is gated
+// during collector smoke tests.
+type SignalMode string
+
+const (
+	// SignalModeAuto resolves to the default signal mode (SignalModeRequired).
+	SignalModeAuto SignalMode = ""
+	// SignalModeRequired fails the test if the signal cannot be verified.
+	SignalModeRequired SignalMode = "required"
+	// SignalModeWarn runs verification as a non-fatal probe, skipping with a
+	// warning if the backend does not retain or return data yet.
+	SignalModeWarn SignalMode = "warn"
+	// SignalModeSkip skips the signal test and disables its collector pipeline.
+	SignalModeSkip SignalMode = "skip"
+)
+
+func parseSignalMode(raw SignalMode, defaultMode SignalMode) (SignalMode, error) {
+	normalized := SignalMode(strings.ToLower(strings.TrimSpace(string(raw))))
+	switch normalized {
+	case SignalModeAuto:
+		return defaultMode, nil
+	case SignalModeRequired, SignalModeWarn, SignalModeSkip:
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("invalid signal mode %q: expected one of required, warn, skip", raw)
+	}
+}
 
 type ApplyPersistent struct {
 	AutoApprove bool `arg:"--auto-approve" default:"false" help:"Approve without prompting. Default is false."`
@@ -121,7 +155,7 @@ type Args struct {
 	// tf/persistent/README.md for details on what is in there.
 	ApplyPersistent *ApplyPersistent `arg:"subcommand:apply-persistent" help:"Terraform apply the resources in tf/persistent and exit (does not run tests)."`
 
-	Cleanup              *CleanupCmd              `arg:"subcommand:cleanup" help:"Clean up resources for a test run"`
+	Cleanup *CleanupCmd `arg:"subcommand:cleanup" help:"Clean up resources for a test run"`
 
 	Local                *LocalCmd                `arg:"subcommand:local" help:"Deploy the test server locally with docker and execute tests"`
 	Gke                  *GkeCmd                  `arg:"subcommand:gke" help:"Deploy the test server on GKE and execute tests"`
@@ -146,8 +180,127 @@ type Args struct {
 	// we create. Pass the GCB build ID in CI to get the build id formatted into
 	// resources created for debugging. If not provided, we generate a hex
 	// string.
-	TestRunID string `arg:"--test-run-id,env:TEST_RUN_ID" help:"Optional test run id to use to partition terraform resources"`
+	TestRunID   string `arg:"--test-run-id,env:TEST_RUN_ID" help:"Optional test run id to use to partition OpenTofu resources"`
 	SkipCleanup bool   `arg:"--skip-cleanup" help:"Skip automatic cleanup after tests (default: false). If enabled, you must run the 'cleanup' subcommand manually or via trigger."`
+
+	// Multi-universe / custom universe parameters (all default to standard googleapis.com values).
+	UniverseDomain           string `arg:"--universe-domain,env:GOOGLE_CLOUD_UNIVERSE_DOMAIN" default:"googleapis.com" help:"Google Cloud universe domain (defaults to googleapis.com)."`
+	Region                   string `arg:"--region,env:REGION" default:"us-central1" help:"GCP region for test resources (e.g. u-us-east1 in a custom universe)."`
+	Zone                     string `arg:"--zone,env:ZONE" help:"GCP zone for zonal test resources (defaults to <region>-a when empty)."`
+	TfStateBucket            string `arg:"--tfstate-bucket,env:TFSTATE_BUCKET" help:"Optional override for remote state GCS bucket name (defaults to sanitized <project-id>-e2e-tfstate)."`
+	GkeClusterName           string `arg:"--gke-cluster-name,env:GKE_CLUSTER_NAME" help:"Optional override for the persistent GKE cluster name (defaults to e2etest-default)."`
+	GkeClusterLocation       string `arg:"--gke-cluster-location,env:GKE_CLUSTER_LOCATION" help:"Optional override for the GKE cluster location (defaults to --region)."`
+	K8sNamespace             string `arg:"--k8s-namespace,env:K8S_NAMESPACE" help:"Optional Kubernetes namespace for GKE collector workloads (useful when targeting a Workload Identity KSA outside default)."`
+	GceMachineType           string `arg:"--gce-machine-type,env:GCE_MACHINE_TYPE" help:"Optional override for the GCE VM machine type."`
+	SourceImage              string `arg:"--source-image,env:SOURCE_IMAGE" help:"Optional GCE boot disk image URI override (e.g. projects/<domain>:cos-cloud/global/images/family/cos-stable)."`
+	BootDiskType             string `arg:"--boot-disk-type,env:BOOT_DISK_TYPE" help:"Optional GCE boot disk type override (e.g. hyperdisk-balanced for c3/c4a machine types)."`
+	GceServiceAccount        string `arg:"--gce-service-account,env:GCE_SERVICE_ACCOUNT" help:"Optional GCE service account email for collector VMs."`
+	K8sServiceAccount        string `arg:"--k8s-service-account,env:K8S_SERVICE_ACCOUNT" help:"Optional Kubernetes ServiceAccount name for GKE collector workloads."`
+	DockerRegistry           string `arg:"--docker-registry,env:DOCKER_REGISTRY" help:"Optional Docker registry host for credential configuration (derived from --image when empty)."`
+	EnableLocationWorkaround bool   `arg:"--enable-location-workaround,env:ENABLE_LOCATION_WORKAROUND" default:"false" help:"Opt in to OTTL resource-location rewrites for legacy detectors/gcp builds that misparse u-* custom-universe locations."`
+
+	// Collector smoke test signal gating.
+	LogsMode             SignalMode `arg:"--logs-mode,env:E2E_LOGS_MODE" help:"Logging verification mode: required, warn, or skip (defaults to required)."`
+	MetricsMode          SignalMode `arg:"--metrics-mode,env:E2E_METRICS_MODE" help:"Metrics verification mode: required, warn, or skip (defaults to required)."`
+	TracesMode           SignalMode `arg:"--traces-mode,env:E2E_TRACES_MODE" help:"Traces verification mode: required, warn, or skip (defaults to required)."`
+	RepresentativeMetric string     `arg:"--representative-metric,env:E2E_REPRESENTATIVE_METRIC" help:"Optional override for the Cloud Monitoring metric type checked by TestMetrics."`
+}
+
+// EffectiveUniverseDomain returns the trimmed, lowercased universe domain,
+// defaulting to googleapis.com when empty.
+func (a *Args) EffectiveUniverseDomain() string {
+	ud := strings.ToLower(strings.TrimSpace(a.UniverseDomain))
+	if ud == "" {
+		return DefaultUniverseDomain
+	}
+	return ud
+}
+
+// IsCustomUniverse reports whether the configured universe domain targets a
+// non-default Google Cloud universe.
+func (a *Args) IsCustomUniverse() bool {
+	return a.EffectiveUniverseDomain() != DefaultUniverseDomain
+}
+
+// EffectiveRegion returns the trimmed region, defaulting to us-central1.
+func (a *Args) EffectiveRegion() string {
+	r := strings.TrimSpace(a.Region)
+	if r == "" {
+		return DefaultRegion
+	}
+	return r
+}
+
+// EffectiveLogsMode returns the resolved signal mode for TestLogging.
+func (a *Args) EffectiveLogsMode() (SignalMode, error) {
+	return parseSignalMode(a.LogsMode, SignalModeRequired)
+}
+
+// EffectiveMetricsMode returns the resolved signal mode for TestMetrics.
+// Defaults to required unless explicitly overridden.
+func (a *Args) EffectiveMetricsMode() (SignalMode, error) {
+	return parseSignalMode(a.MetricsMode, SignalModeRequired)
+}
+
+// EffectiveTracesMode returns the resolved signal mode for TestTraces.
+// Defaults to required unless explicitly overridden.
+func (a *Args) EffectiveTracesMode() (SignalMode, error) {
+	return parseSignalMode(a.TracesMode, SignalModeRequired)
+}
+
+// Validate checks that CLI/environment flag values are well-formed.
+func (a *Args) Validate() error {
+	if _, err := setuptf.NormalizeUniverseDomain(a.UniverseDomain); err != nil {
+		return fmt.Errorf("--universe-domain: %w", err)
+	}
+	if strings.TrimSpace(a.TfStateBucket) != "" {
+		if _, err := setuptf.TfStateBucketName(a.ProjectID, a.TfStateBucket); err != nil {
+			return fmt.Errorf("--tfstate-bucket: %w", err)
+		}
+	}
+	logsMode, err := a.EffectiveLogsMode()
+	if err != nil {
+		return fmt.Errorf("--logs-mode: %w", err)
+	}
+	metricsMode, err := a.EffectiveMetricsMode()
+	if err != nil {
+		return fmt.Errorf("--metrics-mode: %w", err)
+	}
+	tracesMode, err := a.EffectiveTracesMode()
+	if err != nil {
+		return fmt.Errorf("--traces-mode: %w", err)
+	}
+	if a.Cleanup == nil && a.ApplyPersistent == nil &&
+		logsMode == SignalModeSkip && metricsMode == SignalModeSkip && tracesMode == SignalModeSkip {
+		return fmt.Errorf("at least one telemetry signal (logs, metrics, or traces) must be enabled; all three are set to skip")
+	}
+	return nil
+}
+
+// TfOptions returns OpenTofu backend and universe options derived from Args.
+func (a *Args) TfOptions() setuptf.Options {
+	return setuptf.Options{
+		TfStateBucket:  a.TfStateBucket,
+		UniverseDomain: a.EffectiveUniverseDomain(),
+	}
+}
+
+// CommonTfVars returns OpenTofu variables declared in tf/common/main-common.tf.
+func (a *Args) CommonTfVars() map[string]string {
+	vars := map[string]string{
+		"region":          a.EffectiveRegion(),
+		"universe_domain": a.EffectiveUniverseDomain(),
+	}
+	if z := strings.TrimSpace(a.Zone); z != "" {
+		vars["zone"] = z
+	}
+	if name := strings.TrimSpace(a.GkeClusterName); name != "" {
+		vars["gke_cluster_name"] = name
+	}
+	if loc := strings.TrimSpace(a.GkeClusterLocation); loc != "" {
+		vars["gke_cluster_location"] = loc
+	}
+	return vars
 }
 
 type Cleanup func()
@@ -165,7 +318,7 @@ type SetupCollectorFunc func(
 
 func NoopCleanup() {}
 
-type ApplyPersistentFunc func(ctx context.Context, projectID string, autoApprove bool, logger *log.Logger) error
+type ApplyPersistentFunc func(ctx context.Context, args *Args, logger *log.Logger) error
 
 func InitTestMain(args *Args, applyPersistent ApplyPersistentFunc) (*log.Logger, context.Context, bool) {
 	rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -173,13 +326,16 @@ func InitTestMain(args *Args, applyPersistent ApplyPersistentFunc) (*log.Logger,
 	if p.Subcommand() == nil {
 		p.Fail("missing command")
 	}
+	if err := args.Validate(); err != nil {
+		p.Fail(err.Error())
+	}
 	// Need a logger just for TestMain() before testing.T is available
 	logger := log.New(os.Stdout, "TestMain: ", log.LstdFlags|log.Lshortfile)
 	ctx := context.Background()
 
 	// Handle cleanup subcommand
 	if args.Cleanup != nil {
-		err := setuptf.CleanupTf(ctx, args.ProjectID, args.TestRunID, logger)
+		err := setuptf.CleanupTfWithOptions(ctx, args.ProjectID, args.TestRunID, args.CommonTfVars(), args.TfOptions(), logger)
 		if err != nil {
 			logger.Panic(err)
 		}
@@ -188,7 +344,7 @@ func InitTestMain(args *Args, applyPersistent ApplyPersistentFunc) (*log.Logger,
 
 	// Handle special case of just creating persistent resources
 	if args.ApplyPersistent != nil {
-		err := applyPersistent(ctx, args.ProjectID, args.ApplyPersistent.AutoApprove, logger)
+		err := applyPersistent(ctx, args, logger)
 		if err != nil {
 			logger.Panic(err)
 		}

@@ -77,8 +77,33 @@ func TestParseFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.pubsubTopic != defaultPubSubTopic || !cfg.execute {
+	if cfg.pubsubTopic != defaultPubSubTopic || !cfg.execute || cfg.tfStateBucket != "p-e2e-tfstate" {
 		t.Errorf("unexpected parsed config: %+v", cfg)
+	}
+
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "apis-example.goog")
+	customCfg, err := parseFlags([]string{"--project-id=example-org:collector-e2e"})
+	if err != nil {
+		t.Fatalf("unexpected error for custom universe flags: %v", err)
+	}
+	if customCfg.tfStateBucket != "example-org-collector-e2e-e2e-tfstate" || customCfg.universeDomain != "apis-example.goog" {
+		t.Errorf("unexpected custom universe config: %+v", customCfg)
+	}
+
+	if _, err := parseFlags([]string{"--project-id=p", "--tfstate-bucket=bad:bucket"}); err == nil {
+		t.Errorf("expected error for invalid --tfstate-bucket")
+	}
+	for _, badUD := range []string{"https://apis-example.goog", "apis-example.goog:443", "nodot"} {
+		if _, err := parseFlags([]string{"--project-id=p", "--universe-domain=" + badUD}); err == nil {
+			t.Errorf("expected error for invalid --universe-domain %q", badUD)
+		}
+	}
+	upperCfg, err := parseFlags([]string{"--project-id=p", "--universe-domain=GOOGLEAPIS.COM"})
+	if err != nil {
+		t.Fatalf("unexpected error for uppercase default universe: %v", err)
+	}
+	if upperCfg.universeDomain != "googleapis.com" {
+		t.Errorf("universeDomain = %q, want googleapis.com", upperCfg.universeDomain)
 	}
 }
 

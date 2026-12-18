@@ -14,6 +14,7 @@
 
 
 resource "kubernetes_namespace_v1" "namespace" {
+  count = var.k8s_namespace == "" ? 1 : 0
   metadata {
     name = "operator-${terraform.workspace}"
   }
@@ -25,45 +26,50 @@ resource "kubernetes_manifest" "collector" {
     kind       = "OpenTelemetryCollector"
 
     metadata = {
-      name      = "collector"
-      namespace = kubernetes_namespace_v1.namespace.metadata[0].name
+      name      = var.k8s_namespace != "" ? "collector-${terraform.workspace}" : "collector"
+      namespace = var.k8s_namespace != "" ? var.k8s_namespace : kubernetes_namespace_v1.namespace[0].metadata[0].name
     }
 
-    spec = {
-      image           = var.image
-      config          = module.otel_config.config
-      mode            = "deployment"
-      configVersions  = 3
-      ipFamilyPolicy  = "SingleStack"
-      managementState = "managed"
-      upgradeStrategy = "automatic"
-      env = [
-        {
-          name = "POD_NAME"
-          valueFrom = {
-            fieldRef = {
-              fieldPath = "metadata.name"
+    spec = merge(
+      {
+        image           = var.image
+        config          = module.otel_config.config
+        mode            = "deployment"
+        configVersions  = 3
+        ipFamilyPolicy  = "SingleStack"
+        managementState = "managed"
+        upgradeStrategy = "automatic"
+        env = [
+          {
+            name = "POD_NAME"
+            valueFrom = {
+              fieldRef = {
+                fieldPath = "metadata.name"
+              }
             }
-          }
-        },
-        {
-          name = "NAMESPACE_NAME"
-          valueFrom = {
-            fieldRef = {
-              fieldPath = "metadata.namespace"
+          },
+          {
+            name = "NAMESPACE_NAME"
+            valueFrom = {
+              fieldRef = {
+                fieldPath = "metadata.namespace"
+              }
             }
-          }
-        },
-        {
-          name  = "CONTAINER_NAME"
-          value = "collector"
-        },
-        {
-          name  = "OTEL_RESOURCE_ATTRIBUTES"
-          value = "k8s.pod.name=$(POD_NAME),k8s.namespace.name=$(NAMESPACE_NAME),k8s.container.name=$(CONTAINER_NAME)"
-        },
-      ]
-    }
+          },
+          {
+            name  = "CONTAINER_NAME"
+            value = "collector"
+          },
+          {
+            name  = "OTEL_RESOURCE_ATTRIBUTES"
+            value = "k8s.pod.name=$(POD_NAME),k8s.namespace.name=$(NAMESPACE_NAME),k8s.container.name=$(CONTAINER_NAME)"
+          },
+        ]
+      },
+      var.k8s_service_account_name != "" ? {
+        serviceAccount = var.k8s_service_account_name
+      } : {}
+    )
   }
   computed_fields = [
     "metadata.annotations",
@@ -74,10 +80,56 @@ resource "kubernetes_manifest" "collector" {
 }
 
 module "otel_config" {
-  source      = "../modules/otel-config"
-  test_run_id = terraform.workspace
+  source                     = "../modules/otel-config"
+  test_run_id                = terraform.workspace
+  project_id                 = var.project_id
+  universe_domain            = var.universe_domain
+  disable_gcp_host_type      = local.is_custom_universe
+  enable_location_workaround = var.enable_location_workaround
+  cluster_location           = var.enable_location_workaround ? local.gke_cluster_location : ""
+  health_check_endpoint      = "0.0.0.0:13133"
+  enable_logs                = var.enable_logs
+  enable_metrics             = var.enable_metrics
+  enable_traces              = var.enable_traces
 }
 
 variable "image" {
-  type = string
+  type        = string
+  description = "Collector container image to deploy."
+}
+
+variable "k8s_service_account_name" {
+  type        = string
+  default     = ""
+  description = "Optional Kubernetes ServiceAccount name for the OpenTelemetryCollector workload."
+}
+
+variable "k8s_namespace" {
+  type        = string
+  default     = ""
+  description = "Optional existing Kubernetes namespace for the OpenTelemetryCollector CR (creates operator-<workspace> when empty)."
+}
+
+variable "enable_logs" {
+  type        = bool
+  default     = true
+  description = "Whether to enable the collector logs pipeline."
+}
+
+variable "enable_metrics" {
+  type        = bool
+  default     = true
+  description = "Whether to enable the collector metrics pipeline."
+}
+
+variable "enable_traces" {
+  type        = bool
+  default     = true
+  description = "Whether to enable the collector traces pipeline."
+}
+
+variable "enable_location_workaround" {
+  type        = bool
+  default     = false
+  description = "Opt in to OTTL resource-location rewrites for legacy detectors/gcp builds that misparse u-* custom-universe locations."
 }

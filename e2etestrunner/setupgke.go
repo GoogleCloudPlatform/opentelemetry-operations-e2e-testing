@@ -16,10 +16,9 @@ package e2etestrunner
 
 import (
 	"context"
-	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting"
-	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting/setuptf"
 	"log"
 
+	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etestrunner/testclient"
 )
 
@@ -33,13 +32,9 @@ func SetupGke(
 	args *e2etesting.Args,
 	logger *log.Logger,
 ) (*testclient.Client, e2etesting.Cleanup, error) {
-	cleanup := func() {
-		setuptf.CleanupTf(ctx, args.ProjectID, args.TestRunID, logger)
-	}
-	pubsubInfo, err := setuptf.SetupTf(
+	pubsubInfo, cleanup, err := setupRunnerTf(
 		ctx,
-		args.ProjectID,
-		args.TestRunID,
+		args,
 		gkeTfDir,
 		map[string]string{
 			"image": args.Gke.Image,
