@@ -41,6 +41,7 @@ func TestArgsDefaultsDefaultUniverse(t *testing.T) {
 	assert.Equal(t, DefaultUniverseDomain, a.EffectiveUniverseDomain())
 	assert.False(t, a.IsCustomUniverse())
 	assert.Equal(t, DefaultRegion, a.EffectiveRegion())
+	assert.False(t, a.EnableLocationWorkaround)
 
 	logsMode, err := a.EffectiveLogsMode()
 	require.NoError(t, err)
@@ -72,6 +73,9 @@ func TestArgsCustomUniverseDefaultsAndEnv(t *testing.T) {
 	t.Setenv("GKE_CLUSTER_NAME", "collector-autopilot")
 	t.Setenv("GKE_CLUSTER_LOCATION", "u-us-east1")
 	t.Setenv("K8S_NAMESPACE", "collector-e2e")
+	t.Setenv("GCE_SERVICE_ACCOUNT", "collector-sa@collector-e2e.example-org.iam.gserviceaccount.com")
+	t.Setenv("K8S_SERVICE_ACCOUNT", "collector-ksa")
+	t.Setenv("ENABLE_LOCATION_WORKAROUND", "true")
 	t.Setenv("SOURCE_IMAGE", "projects/example-org:cos-cloud/global/images/family/cos-stable")
 	t.Setenv("BOOT_DISK_TYPE", "hyperdisk-balanced")
 
@@ -89,6 +93,9 @@ func TestArgsCustomUniverseDefaultsAndEnv(t *testing.T) {
 	assert.True(t, a.IsCustomUniverse())
 	assert.Equal(t, "custom-universe-tfstate-bucket", a.TfStateBucket)
 	assert.Equal(t, "collector-e2e", a.K8sNamespace)
+	assert.Equal(t, "collector-sa@collector-e2e.example-org.iam.gserviceaccount.com", a.GceServiceAccount)
+	assert.Equal(t, "collector-ksa", a.K8sServiceAccount)
+	assert.True(t, a.EnableLocationWorkaround)
 	assert.Equal(t, "projects/example-org:cos-cloud/global/images/family/cos-stable", a.SourceImage)
 	assert.Equal(t, "hyperdisk-balanced", a.BootDiskType)
 
@@ -98,11 +105,11 @@ func TestArgsCustomUniverseDefaultsAndEnv(t *testing.T) {
 
 	metricsMode, err := a.EffectiveMetricsMode()
 	require.NoError(t, err)
-	assert.Equal(t, SignalModeWarn, metricsMode)
+	assert.Equal(t, SignalModeRequired, metricsMode)
 
 	tracesMode, err := a.EffectiveTracesMode()
 	require.NoError(t, err)
-	assert.Equal(t, SignalModeSkip, tracesMode)
+	assert.Equal(t, SignalModeRequired, tracesMode)
 
 	assert.Equal(t, map[string]string{
 		"region":               "u-us-east1",
@@ -153,6 +160,14 @@ func TestArgsSignalModeOverridesAndValidation(t *testing.T) {
 	}
 	require.NoError(t, cleanupOnly.Validate())
 
+	// Traces defaults to required on custom universes too, so skipping logs and metrics alone still leaves traces enabled.
+	tracesOnly := Args{
+		UniverseDomain: "apis-example.goog",
+		LogsMode:       SignalModeSkip,
+		MetricsMode:    SignalModeSkip,
+	}
+	require.NoError(t, tracesOnly.Validate())
+
 	invalid := []Args{
 		{UniverseDomain: "https://apis-example.goog"},
 		{UniverseDomain: "apis-example.goog:443"},
@@ -166,8 +181,7 @@ func TestArgsSignalModeOverridesAndValidation(t *testing.T) {
 		{TracesMode: "off"},
 		// All three signals skipped would render an empty service.pipelines rejected by the collector.
 		{LogsMode: SignalModeSkip, MetricsMode: SignalModeSkip, TracesMode: SignalModeSkip},
-		// In a custom universe, traces defaults to skip, so skipping both logs and metrics leaves 0 enabled pipelines.
-		{UniverseDomain: "apis-example.goog", LogsMode: SignalModeSkip, MetricsMode: SignalModeSkip},
+		{UniverseDomain: "apis-example.goog", LogsMode: SignalModeSkip, MetricsMode: SignalModeSkip, TracesMode: SignalModeSkip},
 	}
 	for _, tc := range invalid {
 		assert.Error(t, tc.Validate())

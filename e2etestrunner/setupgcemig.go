@@ -20,7 +20,6 @@ import (
 	"strconv"
 
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting"
-	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etesting/setuptf"
 	"github.com/GoogleCloudPlatform/opentelemetry-operations-e2e-testing/e2etestrunner/testclient"
 )
 
@@ -35,13 +34,9 @@ func SetupGceMig(
 	args *e2etesting.Args,
 	logger *log.Logger,
 ) (*testclient.Client, e2etesting.Cleanup, error) {
-	cleanup := func() {
-		setuptf.CleanupTf(ctx, args.ProjectID, args.TestRunID, logger)
-	}
-	pubsubInfo, err := setuptf.SetupTf(
+	pubsubInfo, cleanup, err := setupRunnerTf(
 		ctx,
-		args.ProjectID,
-		args.TestRunID,
+		args,
 		gceMigTfDir,
 		map[string]string{
 			"image":    args.GceMig.Image,

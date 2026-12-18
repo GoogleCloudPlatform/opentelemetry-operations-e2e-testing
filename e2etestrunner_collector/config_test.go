@@ -185,16 +185,17 @@ func TestCollectorClientsResolveUniverseDomainEndpoints(t *testing.T) {
 }
 
 func TestBuildCollectorTfVars(t *testing.T) {
-	t.Run("custom universe GCE defaults", func(t *testing.T) {
+	t.Run("custom universe GCE defaults keep all signals enabled and only forward GCE service account", func(t *testing.T) {
 		a := &e2etesting.Args{
-			UniverseDomain: "apis-example.goog",
-			Region:         "u-us-east1",
-			Zone:           "u-us-east1-b",
-			GceMachineType: "c3-standard-4",
-			SourceImage:    "projects/example-org:cos-cloud/global/images/family/cos-stable",
-			BootDiskType:   "hyperdisk-balanced",
-			ServiceAccount: "collector-sa@collector-e2e.example-org.iam.gserviceaccount.com",
-			DockerRegistry: "docker.pkg-example.goog",
+			UniverseDomain:    "apis-example.goog",
+			Region:            "u-us-east1",
+			Zone:              "u-us-east1-b",
+			GceMachineType:    "c3-standard-4",
+			SourceImage:       "projects/example-org:cos-cloud/global/images/family/cos-stable",
+			BootDiskType:      "hyperdisk-balanced",
+			GceServiceAccount: "collector-sa@collector-e2e.example-org.iam.gserviceaccount.com",
+			K8sServiceAccount: "collector-ksa",
+			DockerRegistry:    "docker.pkg-example.goog",
 		}
 		vars, err := buildCollectorTfVars(a, "docker.pkg-example.goog/example-org/cloud-ops-agents-artifacts/opentelemetry-collector/otelcol-google:0.166.0", targetGCE)
 		require.NoError(t, err)
@@ -205,26 +206,46 @@ func TestBuildCollectorTfVars(t *testing.T) {
 			"image":                 "docker.pkg-example.goog/example-org/cloud-ops-agents-artifacts/opentelemetry-collector/otelcol-google:0.166.0",
 			"enable_logs":           "true",
 			"enable_metrics":        "true",
-			"enable_traces":         "false",
+			"enable_traces":         "true",
 			"machine_type":          "c3-standard-4",
 			"source_image":          "projects/example-org:cos-cloud/global/images/family/cos-stable",
 			"boot_disk_type":        "hyperdisk-balanced",
 			"service_account_email": "collector-sa@collector-e2e.example-org.iam.gserviceaccount.com",
 			"docker_registry":       "docker.pkg-example.goog",
 		}, vars)
+		assert.NotContains(t, vars, "k8s_service_account_name")
+		assert.NotContains(t, vars, "enable_location_workaround")
+	})
+
+	t.Run("custom universe GCE forwards opt-in enable_location_workaround and explicit signal skips", func(t *testing.T) {
+		a := &e2etesting.Args{
+			UniverseDomain:           "apis-example.goog",
+			Region:                   "u-us-east1",
+			MetricsMode:              e2etesting.SignalModeWarn,
+			TracesMode:               e2etesting.SignalModeSkip,
+			EnableLocationWorkaround: true,
+		}
+		vars, err := buildCollectorTfVars(a, "docker.pkg-example.goog/img:0.166.0", targetGCE)
+		require.NoError(t, err)
+		assert.Equal(t, "true", vars["enable_logs"])
+		assert.Equal(t, "true", vars["enable_metrics"])
+		assert.Equal(t, "false", vars["enable_traces"])
+		assert.Equal(t, "true", vars["enable_location_workaround"])
 	})
 
 	t.Run("custom universe GKE logs-only uses k8s_service_account_name and k8s_namespace and omits GCE-only vars", func(t *testing.T) {
 		a := &e2etesting.Args{
-			UniverseDomain: "apis-example.goog",
-			Region:         "u-us-east1",
-			MetricsMode:    e2etesting.SignalModeSkip,
-			GceMachineType: "c3-standard-4",
-			SourceImage:    "projects/example-org:cos-cloud/global/images/family/cos-stable",
-			BootDiskType:   "hyperdisk-balanced",
-			ServiceAccount: "collector-ksa",
-			K8sNamespace:   "collector-e2e",
-			DockerRegistry: "docker.pkg-example.goog",
+			UniverseDomain:    "apis-example.goog",
+			Region:            "u-us-east1",
+			MetricsMode:       e2etesting.SignalModeSkip,
+			TracesMode:        e2etesting.SignalModeSkip,
+			GceMachineType:    "c3-standard-4",
+			SourceImage:       "projects/example-org:cos-cloud/global/images/family/cos-stable",
+			BootDiskType:      "hyperdisk-balanced",
+			GceServiceAccount: "collector-sa@collector-e2e.example-org.iam.gserviceaccount.com",
+			K8sServiceAccount: "collector-ksa",
+			K8sNamespace:      "collector-e2e",
+			DockerRegistry:    "docker.pkg-example.goog",
 		}
 		vars, err := buildCollectorTfVars(a, "docker.pkg-example.goog/img:0.166.0", targetGKE)
 		require.NoError(t, err)
@@ -238,6 +259,7 @@ func TestBuildCollectorTfVars(t *testing.T) {
 		assert.NotContains(t, vars, "boot_disk_type")
 		assert.NotContains(t, vars, "service_account_email")
 		assert.NotContains(t, vars, "docker_registry")
+		assert.NotContains(t, vars, "enable_location_workaround")
 	})
 
 	t.Run("custom universe GCE ARM forwards docker_registry", func(t *testing.T) {
@@ -265,6 +287,8 @@ func TestBuildCollectorTfVars(t *testing.T) {
 
 func TestGceCollectorArmZonesForArgs(t *testing.T) {
 	assert.Equal(t, gceCollectorArmZones, gceCollectorArmZonesForArgs(&e2etesting.Args{}))
+	assert.Equal(t, gceCollectorArmZones, gceCollectorArmZonesForArgs(&e2etesting.Args{Region: e2etesting.DefaultRegion}))
+	assert.Equal(t, []string{"europe-west1-a"}, gceCollectorArmZonesForArgs(&e2etesting.Args{Region: "europe-west1"}))
 	assert.Equal(t, []string{"us-central1-c"}, gceCollectorArmZonesForArgs(&e2etesting.Args{Zone: "us-central1-c"}))
 	assert.Equal(t, []string{"u-us-east1-a"}, gceCollectorArmZonesForArgs(&e2etesting.Args{
 		UniverseDomain: "apis-example.goog",
@@ -435,6 +459,19 @@ func TestVerifySignalGatingAndRetries(t *testing.T) {
 		})
 		assert.Nil(t, got)
 		assert.Contains(t, rep.fatalMsg, "malformed/truncated custom-universe location")
+		assert.Empty(t, rep.skipMsg)
+	})
+
+	t.Run("metrics warn mode fails fatally when returned series has truncated custom-universe location", func(t *testing.T) {
+		rep := &fakeSignalReporter{}
+		got := verifyMetrics(ctx, rep, e2etesting.SignalModeWarn, true, "k8s_container", defaultRepresentativeMetric, 0, func(context.Context) ([]*monitoringpb.TimeSeries, error) {
+			return []*monitoringpb.TimeSeries{{
+				Resource: &monitoredrespb.MonitoredResource{Type: "k8s_container", Labels: map[string]string{"location": "u-us"}},
+			}}, nil
+		})
+		assert.Nil(t, got)
+		assert.Contains(t, rep.fatalMsg, "malformed/truncated custom-universe location")
+		assert.Empty(t, rep.skipMsg)
 	})
 
 	t.Run("logging required mode validates intact custom-universe k8s_container location", func(t *testing.T) {
@@ -458,6 +495,19 @@ func TestVerifySignalGatingAndRetries(t *testing.T) {
 		})
 		assert.Nil(t, got)
 		assert.Contains(t, rep.fatalMsg, "malformed/truncated custom-universe zone")
+		assert.Empty(t, rep.skipMsg)
+	})
+
+	t.Run("logging warn mode fails fatally when returned entry has truncated custom-universe zone", func(t *testing.T) {
+		rep := &fakeSignalReporter{}
+		got := verifyLogging(ctx, rep, e2etesting.SignalModeWarn, true, "gce_instance", "filter", 0, func(context.Context) (*logging.Entry, error) {
+			return &logging.Entry{
+				Resource: &monitoredrespb.MonitoredResource{Type: "gce_instance", Labels: map[string]string{"zone": "u-us"}},
+			}, nil
+		})
+		assert.Nil(t, got)
+		assert.Contains(t, rep.fatalMsg, "malformed/truncated custom-universe zone")
+		assert.Empty(t, rep.skipMsg)
 	})
 
 	t.Run("traces skip mode skips without calling backend", func(t *testing.T) {

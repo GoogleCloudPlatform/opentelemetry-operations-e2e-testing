@@ -21,10 +21,16 @@ variable "disable_gcp_host_type" {
   description = "When true, sets resourcedetection gcp.resource_attributes.host.type.enabled=false to suppress default-universe Compute API calls on custom-universe GKE clusters."
 }
 
+variable "enable_location_workaround" {
+  type        = bool
+  default     = false
+  description = "Opt in to OTTL resource-location rewrites for legacy detectors/gcp builds that truncate or drop u-* custom-universe locations."
+}
+
 variable "cluster_location" {
   type        = string
   default     = ""
-  description = "Optional GKE cluster location fallback for custom-universe OTTL remediation on zonal GKE clusters where older detectors/gcp drops 3-hyphen u-* locations."
+  description = "Optional GKE cluster location fallback used when enable_location_workaround is true on zonal GKE clusters where legacy detectors/gcp drops 3-hyphen u-* locations."
 }
 
 variable "enable_logs" {
@@ -41,8 +47,8 @@ variable "enable_metrics" {
 
 variable "enable_traces" {
   type        = bool
-  default     = null
-  description = "Whether to enable the traces pipeline and internal trace self-telemetry. Defaults to true on googleapis.com and false in custom universes."
+  default     = true
+  description = "Whether to enable the traces pipeline and internal trace self-telemetry."
 }
 
 variable "exporter_timeout" {
@@ -60,21 +66,18 @@ variable "health_check_endpoint" {
 locals {
   universe_domain    = lower(trimspace(var.universe_domain)) != "" ? lower(trimspace(var.universe_domain)) : "googleapis.com"
   is_custom_universe = local.universe_domain != "googleapis.com"
-  enable_traces      = var.enable_traces != null ? var.enable_traces : !local.is_custom_universe
   exporter_timeout   = var.exporter_timeout != "" ? var.exporter_timeout : (local.is_custom_universe ? "30s" : "")
 
-  # OTTL resource remediation for custom-universe u-* location parsing bugs in older detectors/gcp builds:
+  # Opt-in OTTL resource-location remediation for legacy detectors/gcp builds that misparse u-* locations:
   # 1. Zonal GKE fallback when a 3-hyphen u-* cluster-location is dropped by detectors/gcp.
-  # 2. Populate underscore gcp.project_id from cloud.account.id.
-  # 3. Reconstruct cloud.region from cloud.availability_zone when u-* was truncated to u-<geo> (e.g. "u-us").
-  # 4. Strip trailing zone suffix from 3-hyphen u-* values in cloud.region (e.g. u-us-east1-b -> u-us-east1).
-  # 5. Delete misclassified 2-hyphen regional u-* values from cloud.availability_zone on GKE.
+  # 2. Reconstruct cloud.region from cloud.availability_zone when u-* was truncated to u-<geo> (e.g. "u-us").
+  # 3. Strip trailing zone suffix from 3-hyphen u-* values in cloud.region (e.g. u-us-east1-b -> u-us-east1).
+  # 4. Delete misclassified 2-hyphen regional u-* values from cloud.availability_zone on GKE.
   custom_universe_resource_statements = concat(
     var.cluster_location != "" ? [
       "set(resource.attributes[\"cloud.availability_zone\"], ${format("%q", var.cluster_location)}) where resource.attributes[\"cloud.availability_zone\"] == nil and resource.attributes[\"cloud.region\"] == nil",
     ] : [],
     [
-      "set(resource.attributes[\"gcp.project_id\"], resource.attributes[\"cloud.account.id\"]) where resource.attributes[\"gcp.project_id\"] == nil and resource.attributes[\"cloud.account.id\"] != nil",
       "set(resource.attributes[\"cloud.region\"], resource.attributes[\"cloud.availability_zone\"]) where resource.attributes[\"cloud.availability_zone\"] != nil and IsMatch(resource.attributes[\"cloud.availability_zone\"], \"^u-[^-]+-[^-]+\") and (resource.attributes[\"cloud.region\"] == nil or IsMatch(resource.attributes[\"cloud.region\"], \"^u-[^-]+$\"))",
       "replace_pattern(resource.attributes[\"cloud.region\"], \"^(u-[^-]+-[^-]+)-[^-]+$\", \"$$1\") where resource.attributes[\"cloud.region\"] != nil",
       "delete_key(resource.attributes, \"cloud.availability_zone\") where resource.attributes[\"cloud.platform\"] == \"gcp_kubernetes_engine\" and resource.attributes[\"cloud.availability_zone\"] != nil and IsMatch(resource.attributes[\"cloud.availability_zone\"], \"^u-[^-]+-[^-]+$\")",
@@ -130,7 +133,7 @@ locals {
     },
     var.enable_metrics ? {
       metric_statements = concat(
-        local.is_custom_universe ? [
+        var.enable_location_workaround ? [
           {
             context    = "resource"
             statements = local.custom_universe_resource_statements
@@ -148,7 +151,7 @@ locals {
     } : {},
     var.enable_logs ? {
       log_statements = concat(
-        local.is_custom_universe ? [
+        var.enable_location_workaround ? [
           {
             context    = "resource"
             statements = local.custom_universe_resource_statements
@@ -164,9 +167,9 @@ locals {
         ]
       )
     } : {},
-    local.enable_traces ? {
+    var.enable_traces ? {
       trace_statements = concat(
-        local.is_custom_universe ? [
+        var.enable_location_workaround ? [
           {
             context    = "resource"
             statements = local.custom_universe_resource_statements
@@ -200,7 +203,7 @@ locals {
         universe_domain = local.universe_domain
       }
     } : {},
-    local.is_custom_universe && local.enable_traces ? {
+    local.is_custom_universe && var.enable_traces ? {
       trace = {
         universe_domain = local.universe_domain
       }
@@ -215,7 +218,7 @@ locals {
         exporters  = ["googlecloud"]
       }
     } : {},
-    local.enable_traces ? {
+    var.enable_traces ? {
       traces = {
         receivers  = ["otlp/internal"]
         processors = ["resourcedetection", "transform"]
@@ -253,7 +256,7 @@ locals {
         readers = local.metric_readers
       }
     },
-    local.enable_traces ? {
+    var.enable_traces ? {
       traces = {
         processors = [
           {

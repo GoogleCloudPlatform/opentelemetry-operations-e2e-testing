@@ -36,7 +36,7 @@ func gceCollectorArmZonesForArgs(args *e2etesting.Args) []string {
 	if z := strings.TrimSpace(args.Zone); z != "" {
 		return []string{z}
 	}
-	if args.IsCustomUniverse() {
+	if args.IsCustomUniverse() || args.EffectiveRegion() != e2etesting.DefaultRegion {
 		return []string{args.EffectiveRegion() + "-a"}
 	}
 	return gceCollectorArmZones

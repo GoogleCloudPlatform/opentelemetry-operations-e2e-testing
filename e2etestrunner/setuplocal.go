@@ -41,18 +41,7 @@ func SetupLocal(
 	logger *log.Logger,
 ) (*testclient.Client, e2etesting.Cleanup, error) {
 	// 1. Define basic cleanup that only does Terraform
-	cleanupTf := func() {
-		setuptf.CleanupTf(ctx, args.ProjectID, args.TestRunID, logger)
-	}
-
-	pubsubInfo, err := setuptf.SetupTf(
-		ctx,
-		args.ProjectID,
-		args.TestRunID,
-		localTfDir,
-		map[string]string{},
-		logger,
-	)
+	pubsubInfo, cleanupTf, err := setupRunnerTf(ctx, args, localTfDir, nil, logger)
 	if err != nil {
 		// If SetupTf fails, we still want to try destroying workspace
 		return nil, cleanupTf, err

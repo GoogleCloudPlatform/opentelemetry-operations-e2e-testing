@@ -98,6 +98,9 @@ func buildCollectorTfVars(args *e2etesting.Args, image string, target collectorT
 	vars["enable_logs"] = strconv.FormatBool(logsMode != e2etesting.SignalModeSkip)
 	vars["enable_metrics"] = strconv.FormatBool(metricsMode != e2etesting.SignalModeSkip)
 	vars["enable_traces"] = strconv.FormatBool(tracesMode != e2etesting.SignalModeSkip)
+	if args.EnableLocationWorkaround {
+		vars["enable_location_workaround"] = "true"
+	}
 
 	switch target {
 	case targetGCE, targetGCEArm:
@@ -110,14 +113,14 @@ func buildCollectorTfVars(args *e2etesting.Args, image string, target collectorT
 		if dt := strings.TrimSpace(args.BootDiskType); dt != "" {
 			vars["boot_disk_type"] = dt
 		}
-		if sa := strings.TrimSpace(args.ServiceAccount); sa != "" {
+		if sa := strings.TrimSpace(args.GceServiceAccount); sa != "" {
 			vars["service_account_email"] = sa
 		}
 		if reg := strings.TrimSpace(args.DockerRegistry); reg != "" {
 			vars["docker_registry"] = reg
 		}
 	case targetGKE, targetGKEOperator:
-		if sa := strings.TrimSpace(args.ServiceAccount); sa != "" {
+		if sa := strings.TrimSpace(args.K8sServiceAccount); sa != "" {
 			vars["k8s_service_account_name"] = sa
 		}
 		if ns := strings.TrimSpace(args.K8sNamespace); ns != "" {
@@ -241,7 +244,7 @@ func verifyMetrics(
 	}
 	if isCustomUniverse {
 		if locErr := validateCustomUniverseResourceLocation(resType, tsList[0].Resource); locErr != nil {
-			handleSignalFailure(r, mode, "Metric time series failed monitored resource location check: %v (resource=%v)", locErr, tsList[0].Resource)
+			r.Fatalf("Metric time series failed monitored resource location check: %v (resource=%v)", locErr, tsList[0].Resource)
 			return nil
 		}
 	}
@@ -282,7 +285,7 @@ func verifyLogging(
 	}
 	if isCustomUniverse {
 		if locErr := validateCustomUniverseResourceLocation(resType, entry.Resource); locErr != nil {
-			handleSignalFailure(r, mode, "Log entry failed monitored resource location check: %v (entry=%v)", locErr, entry)
+			r.Fatalf("Log entry failed monitored resource location check: %v (entry=%v)", locErr, entry)
 			return nil
 		}
 	}

@@ -42,10 +42,10 @@ const (
 	tfStateBucketSuffix      = "-e2e-tfstate"
 	maxGCSBucketNameLen      = 63
 	// Must stay in sync with backend "gcs" prefix in tf/common/main-common.tf.
-	tfStatePrefix                            = "terraform/state"
-	gcsCheckTimeout                          = 30 * time.Second
-	Push                    SubscriptionMode = "push"
-	Pull                    SubscriptionMode = "pull"
+	tfStatePrefix                    = "terraform/state"
+	gcsCheckTimeout                  = 30 * time.Second
+	Push            SubscriptionMode = "push"
+	Pull            SubscriptionMode = "pull"
 )
 
 var (

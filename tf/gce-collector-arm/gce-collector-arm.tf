@@ -63,13 +63,14 @@ resource "google_compute_instance" "default" {
 }
 
 module "otel_config" {
-  source          = "../modules/otel-config"
-  test_run_id     = terraform.workspace
-  project_id      = var.project_id
-  universe_domain = var.universe_domain
-  enable_logs     = var.enable_logs
-  enable_metrics  = var.enable_metrics
-  enable_traces   = var.enable_traces
+  source                     = "../modules/otel-config"
+  test_run_id                = terraform.workspace
+  project_id                 = var.project_id
+  universe_domain            = var.universe_domain
+  enable_location_workaround = var.enable_location_workaround
+  enable_logs                = var.enable_logs
+  enable_metrics             = var.enable_metrics
+  enable_traces              = var.enable_traces
 }
 
 variable "image" {
@@ -127,6 +128,12 @@ variable "enable_metrics" {
 
 variable "enable_traces" {
   type        = bool
-  default     = null
-  description = "Whether to enable the collector traces pipeline (defaults to true on googleapis.com, false in custom universes)."
+  default     = true
+  description = "Whether to enable the collector traces pipeline."
+}
+
+variable "enable_location_workaround" {
+  type        = bool
+  default     = false
+  description = "Opt in to OTTL resource-location rewrites for legacy detectors/gcp builds that misparse u-* custom-universe locations."
 }

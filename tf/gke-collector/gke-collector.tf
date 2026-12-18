@@ -71,16 +71,17 @@ resource "kubernetes_pod" "collector" {
 }
 
 module "otel_config" {
-  source                = "../modules/otel-config"
-  test_run_id           = terraform.workspace
-  project_id            = var.project_id
-  universe_domain       = var.universe_domain
-  disable_gcp_host_type = local.is_custom_universe
-  cluster_location      = local.is_custom_universe ? local.gke_cluster_location : ""
-  health_check_endpoint = "0.0.0.0:13133"
-  enable_logs           = var.enable_logs
-  enable_metrics        = var.enable_metrics
-  enable_traces         = var.enable_traces
+  source                     = "../modules/otel-config"
+  test_run_id                = terraform.workspace
+  project_id                 = var.project_id
+  universe_domain            = var.universe_domain
+  disable_gcp_host_type      = local.is_custom_universe
+  enable_location_workaround = var.enable_location_workaround
+  cluster_location           = var.enable_location_workaround ? local.gke_cluster_location : ""
+  health_check_endpoint      = "0.0.0.0:13133"
+  enable_logs                = var.enable_logs
+  enable_metrics             = var.enable_metrics
+  enable_traces              = var.enable_traces
 }
 
 variable "image" {
@@ -114,6 +115,12 @@ variable "enable_metrics" {
 
 variable "enable_traces" {
   type        = bool
-  default     = null
-  description = "Whether to enable the collector traces pipeline (defaults to true on googleapis.com, false in custom universes)."
+  default     = true
+  description = "Whether to enable the collector traces pipeline."
+}
+
+variable "enable_location_workaround" {
+  type        = bool
+  default     = false
+  description = "Opt in to OTTL resource-location rewrites for legacy detectors/gcp builds that misparse u-* custom-universe locations."
 }
